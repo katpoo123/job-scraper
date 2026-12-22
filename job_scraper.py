@@ -1533,13 +1533,14 @@ commute — where the office is relative to Oakland, formatted "<bucket> — <ci
 - "Out of area": outside the Bay Area
 - "Remote/Unknown": fully remote or no location given
 
-tooling — rate the data stack, formatted "<rating> — <tools named in posting>"
-(just the rating when no tools are named):
-- "Modern": stack centers on tools like Fivetran, dbt, Snowflake, Hex, BigQuery,
-  Databricks, Airflow, or similar modern data platforms
+tooling — rate the data stack, formatted "<rating> — <tools>", where <tools> is a
+comma-separated list copied word for word from the posting. Never list a tool the
+posting doesn't mention:
+- "Modern": stack centers on cloud warehouses and modern data pipeline,
+  transformation, or notebook tools
 - "Mixed": both modern and legacy tools
-- "Legacy": mostly older tools like Tableau, Excel, SSIS, SSRS
-- "Unknown": no tools named
+- "Legacy": mostly spreadsheets and older BI or reporting tools
+- "Unknown": the posting names no tools
 
 specialties — the role's main domain(s), semicolon-separated, e.g.
 "Machine Learning; Product Analytics; BI; AI; Risk; Data Engineering;
@@ -1577,6 +1578,31 @@ def check_llm() -> bool:
     print(f"Segmenting with {LLM_MODEL} via Ollama at {OLLAMA_URL}.")
     _llm_available = True
     return True
+
+
+def _names_tool(tool: str, text: str) -> bool:
+    return bool(re.search(rf"(?<!\w){re.escape(tool)}(?!\w)", text, re.IGNORECASE))
+
+
+def _checked_tooling(tooling: str, text: str) -> str:
+    """Drop tools the model listed that the posting never names.
+
+    Small models invent them. A rating with no real tool behind it is a guess
+    too, so it becomes "Unknown".
+    """
+    rating, _, listed = tooling.partition("—")
+    tools = []
+    for item in re.split(r"[,;]", listed):
+        item = item.strip(" .")
+        # "AWS and dbt" or "TypeScript/JavaScript", unless named that way ("CI/CD")
+        parts = [item] if _names_tool(item, text) else re.split(r"/|\band\b|[()]", item)
+        tools += [p.strip() for p in parts if p.strip() and _names_tool(p.strip(), text)]
+    tools += [
+        t for t in STACK_TOOLS
+        if re.search(rf"\b{re.escape(t)}\b", text) and not any(_names_tool(t, named) for named in tools)
+    ]
+    unique = list({t.lower(): t for t in reversed(tools)}.values())[::-1]
+    return f"{rating.strip() or 'Unknown'} — {', '.join(unique)}" if unique else "Unknown"
 
 
 def segment_job(job: dict) -> dict:
@@ -1631,6 +1657,8 @@ def segment_job(job: dict) -> dict:
     # salary columns strictly numeric or blank.
     for field in ("salary_lower", "salary_upper"):
         out[field] = re.sub(r"\D", "", out[field])
+    if out["tooling"]:
+        out["tooling"] = _checked_tooling(out["tooling"], f"{job.get('title', '')}\n{job.get('description', '')}")
     return out
 
 
