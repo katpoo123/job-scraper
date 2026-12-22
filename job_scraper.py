@@ -1212,6 +1212,9 @@ def append_row_with_retry(worksheet, row: list, attempts: int = 3) -> bool:
     Long scrape runs leave the Sheets connection idle for many minutes, and the
     first write afterwards can hit a connection reset.
     """
+    # USER_ENTERED runs text starting with these as a formula. A leading
+    # apostrophe makes Sheets store scraped text as plain text instead.
+    row = [f"'{v}" if isinstance(v, str) and v.startswith(("=", "+", "-", "@")) else v for v in row]
     for attempt in range(attempts):
         try:
             worksheet.append_rows([row], value_input_option="USER_ENTERED")
