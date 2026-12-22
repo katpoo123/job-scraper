@@ -703,6 +703,13 @@ def scrape_rippling_job(page: Page, url: str) -> dict:
     soup = BeautifulSoup(page.content(), "html.parser")
     if soup.find(string=re.compile(r"(job not found|no longer accepting applications)", re.IGNORECASE)):
         return {}
+
+    job = _rippling_from_next_data(soup)
+    if job:
+        if not is_us_location(job["location"]):
+            return {}
+        return job
+
     jsonld = _extract_jsonld(soup)
 
     title = _ashby_title(soup, jsonld)
@@ -731,6 +738,69 @@ def scrape_rippling_job(page: Page, url: str) -> dict:
         "title": title,
         "company": company,
         "location": location_raw,
+        "remote": remote,
+        "salary": salary,
+        "description": description,
+    }
+
+
+def _rippling_from_next_data(soup: BeautifulSoup) -> dict:
+    """Read the posting from Rippling's embedded Next.js data blob.
+
+    Rippling pages carry no JSON-LD; og:site_name is "Rippling Recruiting" and
+    og:title appends " | <company>", so the HTML fallbacks get company, title
+    and location wrong. The __NEXT_DATA__ blob has clean fields. Returns {} when
+    the blob is missing or isn't a job post (e.g. a board page).
+    """
+    tag = soup.find("script", id="__NEXT_DATA__")
+    if not tag or not tag.string:
+        return {}
+    try:
+        data = json.loads(tag.string)
+    except json.JSONDecodeError:
+        return {}
+    props = data.get("props") if isinstance(data, dict) else None
+    page_props = props.get("pageProps") if isinstance(props, dict) else None
+    api = page_props.get("apiData") if isinstance(page_props, dict) else None
+    post = api.get("jobPost") if isinstance(api, dict) else None
+    if not isinstance(post, dict) or not post.get("name"):
+        return {}
+
+    locations = [loc for loc in (post.get("workLocations") or []) if isinstance(loc, str)]
+    location = "; ".join(locations)[:200]
+
+    pay_ranges = [p for p in (post.get("payRangeDetails") or []) if isinstance(p, dict)]
+    remote = "Yes" if (
+        re.search(r"\bremote\b", location, re.IGNORECASE)
+        or any(p.get("isRemote") for p in pay_ranges)
+    ) else "No"
+
+    salary = ""
+    for p in pay_ranges:
+        lo, hi = p.get("rangeStart"), p.get("rangeEnd")
+        if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+            unit = p.get("frequency") or ""
+            salary = f"${lo:,.0f} – ${hi:,.0f} {p.get('currency') or 'USD'} {unit}".strip()
+            break
+
+    desc = post.get("description")
+    # description is {"company": html, "role": html}; role first so the
+    # 5000-char cap trims the company blurb rather than the job itself.
+    if isinstance(desc, dict):
+        parts = [desc.get("role"), desc.get("company")] + [
+            v for k, v in desc.items() if k not in ("role", "company")
+        ]
+    else:
+        parts = [desc]
+    description = " ".join(
+        BeautifulSoup(part, "html.parser").get_text(" ", strip=True)
+        for part in parts if isinstance(part, str) and part
+    )[:5000]
+
+    return {
+        "title": str(post["name"]).strip(),
+        "company": str(post.get("companyName") or "").strip(),
+        "location": location,
         "remote": remote,
         "salary": salary,
         "description": description,
