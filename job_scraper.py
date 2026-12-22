@@ -1,6 +1,6 @@
 """
-Searches Ashby, Greenhouse, and Lever job postings via Brave Search API,
-scrapes each posting, and appends new results to a Google Sheet.
+Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings via
+Brave Search API, scrapes each posting, and appends new results to a Google Sheet.
 
 Setup:
   1. Set BRAVE_API_KEY env var (get from https://api.search.brave.com)
@@ -999,7 +999,7 @@ def ensure_headers(worksheet) -> set[str]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Search Ashby, Greenhouse, and Lever job postings and append new results to a Google Sheet."
+        description="Search Ashby, Greenhouse, Lever, Workday, and Rippling job postings and append new results to a Google Sheet."
     )
     parser.add_argument(
         "--mode",
