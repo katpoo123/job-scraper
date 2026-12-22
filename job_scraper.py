@@ -62,6 +62,7 @@ SHEET_HEADERS = [
 # JSON keys returned by segment_job, in the same order as the sheet columns above
 SEGMENT_FIELDS = ["role_type", "salary_lower", "salary_upper", "office_days", "commute", "tooling", "specialties"]
 
+MAX_FAILED_SEARCHES = 3  # stop searching after this many failures in a row
 DEFAULT_PAGES = 1  # Google pages per query; each page costs one SerpApi search
 RESULTS_PER_PAGE = 10  # Google's page size, used to compute the start offset
 DEBUG = os.environ.get("DEBUG", "").lower() in ("1", "true")
@@ -98,7 +99,7 @@ SEEN_HEADERS = ["URL"]
 # "Hex" and "Looker" are also ordinary words).
 TITLE_KEYWORDS_RE = re.compile(
     r"\b(data(?!\s+(?:center|centre|entry))|analytics?|ai|ml|machine learning|"
-    r"business intelligence|bi)\b",
+    r"business intelligence|bi|artificial intelligence|gen\s?ai|llms?)\b",
     re.IGNORECASE,
 )
 STACK_TOOLS = [
@@ -179,7 +180,7 @@ def is_valid_job_url(url: str) -> bool:
 def clean_job_url(url: str) -> str:
     """Strip tracking params and application-form suffixes from a search hit."""
     parts = urlsplit(html.unescape(url))
-    path = re.sub(r"/(apply(/[^/]*)?|application)$", "", parts.path.rstrip("/"))
+    path = re.sub(r"/(apply(/[^/]*)?|application)$", "", parts.path.split("&")[0].rstrip("/"))
     return f"https://{parts.netloc.lower()}{path}"
 
 
@@ -254,14 +255,11 @@ def _serpapi_get(path: str, params: dict) -> dict:
 
 
 def check_search_quota(needed: int) -> None:
-    """Exit before searching if this run could exceed the SerpApi quota (free call)."""
-    try:
-        left = _serpapi_get("account.json", {}).get("total_searches_left")
-    except SearchError as e:
-        sys.exit(str(e))
+    """Raise SearchError if this run could exceed the SerpApi quota (free call)."""
+    left = _serpapi_get("account.json", {}).get("total_searches_left")
     print(f"SerpApi: this run uses up to {needed} search(es); {left} left.")
     if isinstance(left, int) and left < needed:
-        sys.exit("Not enough SerpApi searches left. Use fewer --title values or --pages.")
+        raise SearchError("Not enough SerpApi searches left. Use fewer --title values or --pages.")
 
 
 def google_search(query: str, page: int = 0, freshness: Optional[str] = None) -> tuple[list[str], bool]:
@@ -290,8 +288,25 @@ def google_search(query: str, page: int = 0, freshness: Optional[str] = None) ->
 # Tracked companies (public job-board feeds)
 # ---------------------------------------------------------------------------
 
-def fetch_board_urls(link: str) -> list[str]:
-    """Return every open posting on a company's Ashby, Greenhouse, or Lever board.
+def _feed_description(job: dict) -> str:
+    """Join a feed job's text fields, whichever ATS it came from, as plain text."""
+    parts = [
+        job.get("descriptionPlain"),  # Ashby, Lever
+        job.get("additionalPlain"),  # Lever
+        html.unescape(job["content"]) if isinstance(job.get("content"), str) else None,  # Greenhouse
+    ]
+    lists = job.get("lists")  # Lever's bulleted sections
+    if isinstance(lists, list):
+        parts += [item.get("content") for item in lists if isinstance(item, dict)]
+    return " ".join(
+        BeautifulSoup(part, "html.parser").get_text(" ", strip=True)
+        for part in parts if isinstance(part, str) and part
+    )
+
+
+def fetch_board_jobs(link: str) -> list[dict]:
+    """Return url, title, and description for every open posting on a company's
+    Ashby, Greenhouse, or Lever board.
 
     `link` can be the board itself or any posting on it. Raises SearchError when
     the link isn't a supported board or its feed can't be read.
@@ -306,7 +321,7 @@ def fetch_board_urls(link: str) -> list[str]:
     if host == "jobs.ashbyhq.com":
         feed = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
     elif host in ("boards.greenhouse.io", "job-boards.greenhouse.io"):
-        feed = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
+        feed = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true"
     elif host == "jobs.lever.co":
         feed = f"https://api.lever.co/v0/postings/{slug}?mode=json"
     else:
@@ -324,25 +339,36 @@ def fetch_board_urls(link: str) -> list[str]:
     if not isinstance(jobs, list):
         raise SearchError("job feed had an unexpected format")
 
-    urls = []
+    postings = []
     for job in jobs:
         if not isinstance(job, dict) or not job.get("id") or job.get("isListed") is False:
             continue
         if "greenhouse" in host:
-            urls.append(f"https://job-boards.greenhouse.io/{slug}/jobs/{job['id']}")
+            url = f"https://job-boards.greenhouse.io/{slug}/jobs/{job['id']}"
         else:
-            urls.append(f"https://{host}/{slug}/{job['id']}")
+            url = f"https://{host}/{slug}/{job['id']}"
+        postings.append({
+            "url": url,
+            "title": str(job.get("title") or job.get("text") or ""),
+            "description": _feed_description(job),
+        })
 
-    if urls and "greenhouse" in host:
+    if postings and "greenhouse" in host:
         # Some companies redirect Greenhouse postings to their own site, which
         # the scraper can't read. Say so once instead of skipping every job.
         try:
-            final_host = urlsplit(requests.get(urls[0], headers=SCRAPE_HEADERS, timeout=30).url).netloc
+            final_host = urlsplit(requests.get(postings[0]["url"], headers=SCRAPE_HEADERS, timeout=30).url).netloc
         except requests.RequestException as e:
             raise SearchError(f"job board failed: {type(e).__name__}")
         if not final_host.endswith("greenhouse.io"):
             raise SearchError(f"jobs are hosted on {final_host}, which the scraper can't read")
-    return urls
+    return postings
+
+
+def _rows_below_header(worksheet, headers: list[str]) -> list[list[str]]:
+    """Return a tab's rows, minus the header if it's still there (people edit these)."""
+    rows = worksheet.get_all_values()
+    return rows[1:] if rows and rows[0][:len(headers)] == headers else rows
 
 
 def get_tracked_companies(spreadsheet) -> list[tuple[str, str]]:
@@ -353,7 +379,7 @@ def get_tracked_companies(spreadsheet) -> list[tuple[str, str]]:
         worksheet = spreadsheet.add_worksheet(title=TRACKED_WORKSHEET, rows=200, cols=len(TRACKED_HEADERS))
         worksheet.append_row(TRACKED_HEADERS)
     companies = []
-    for row in worksheet.get_all_values()[1:]:
+    for row in _rows_below_header(worksheet, TRACKED_HEADERS):
         name, link = (row + ["", ""])[:2]
         if link.strip():
             companies.append((name.strip() or link.strip(), link.strip()))
@@ -1195,7 +1221,7 @@ def load_seen_jobs(spreadsheet, current_urls: set[str]):
     except gspread.WorksheetNotFound:
         worksheet = spreadsheet.add_worksheet(title=SEEN_WORKSHEET, rows=1000, cols=len(SEEN_HEADERS))
         worksheet.append_row(SEEN_HEADERS)
-    seen = {job_key(row[0]) for row in worksheet.get_all_values()[1:] if row and row[0]}
+    seen = {job_key(row[0]) for row in _rows_below_header(worksheet, SEEN_HEADERS) if row and row[0]}
     # Hand-edited rows can hold non-links in the URL column; ignore those.
     missing = {
         job_key(u): u for u in current_urls
@@ -1298,8 +1324,17 @@ def main():
     max_pages = 1 if args.mode == "smoke" or DEBUG else args.pages
 
     print(f"Mode: {args.mode} (freshness={freshness or 'none'})")
+    search_problem = ""
     if search_terms:
-        check_search_quota(len(search_terms) * len(ats_domains) * max_pages)
+        try:
+            check_search_quota(len(search_terms) * len(ats_domains) * max_pages)
+        except SearchError as e:
+            if args.mode == "smoke":
+                sys.exit(str(e))
+            # Tracked companies don't need SerpApi, so still check those.
+            search_problem = f"Google searches were skipped: {e}"
+            print(search_problem)
+            search_terms = []
     check_llm()
     print("Connecting to Google Sheet...")
     worksheet = get_sheet(SHEET_ID)
@@ -1310,26 +1345,32 @@ def main():
     new_urls: list[str] = []
     seen_sheet, seen = load_seen_jobs(worksheet.spreadsheet, existing_urls)
     failed_searches = 0
+    failures_in_a_row = 0
     failed_boards = 0
 
     if args.mode != "smoke":
         print("Checking tracked companies...")
         for company, link in get_tracked_companies(worksheet.spreadsheet):
             try:
-                board_urls = fetch_board_urls(link)
+                postings = fetch_board_jobs(link)
             except SearchError as e:
                 failed_boards += 1
                 print(f"  {company}: failed: {e}")
                 continue
-            fresh = [u for u in board_urls if job_key(u) not in seen]
+            unsaved = [p for p in postings if job_key(p["url"]) not in seen]
+            # Judge relevance from the feed, so unsuitable jobs aren't scraped every run.
+            fresh = [p["url"] for p in unsaved if is_relevant(p, args.title or [])]
             if DEBUG:
                 fresh = fresh[:DEBUG_LIMIT_PER_COMBO]
             seen.update(job_key(u) for u in fresh)
             new_urls.extend(fresh)
-            print(f"  {company}: {len(board_urls)} open job(s), {len(fresh)} not in the sheet yet.")
+            print(f"  {company}: {len(postings)} open job(s), {len(unsaved)} not saved yet, "
+                  f"{len(fresh)} of those relevant.")
 
     for term in search_terms:
         for domain in ats_domains:
+            if failures_in_a_row >= MAX_FAILED_SEARCHES:
+                break
             combo_count = 0
             query = f'site:{domain} "{term}"'
             for search_page in range(max_pages):
@@ -1341,8 +1382,13 @@ def main():
                 except SearchError as e:
                     # Keep going: jobs already found should still be scraped.
                     failed_searches += 1
+                    failures_in_a_row += 1
                     print(f"  Search failed: {e}")
+                    if failures_in_a_row >= MAX_FAILED_SEARCHES:
+                        search_problem = "Google searches were stopped early after repeated failures."
+                        print(search_problem)
                     break
+                failures_in_a_row = 0
                 print(f"  Got {len(results)} result(s). First URL: {results[0] if results else ''}")
                 for result_url in results:
                     if DEBUG and combo_count >= DEBUG_LIMIT_PER_COMBO:
@@ -1409,10 +1455,10 @@ def main():
         print(f"Appended {appended} new job(s) to the sheet.")
     else:
         print("No new jobs to add.")
-    if failed_searches or failed_boards:
+    if search_problem or failed_searches or failed_boards:
         sys.exit(
             f"{failed_searches} search(es) and {failed_boards} tracked company board(s) failed, "
-            "so this run may have missed jobs."
+            f"so this run may have missed jobs. {search_problem}".rstrip()
         )
 
 

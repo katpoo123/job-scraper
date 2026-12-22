@@ -75,7 +75,7 @@ If `--title` is omitted entirely, the search defaults to `["head of data", "lead
 
 ### `--pages`
 
-Google result pages (about 10 results each) to read per title and ATS site; default 1. Each page costs one SerpApi search, so a run uses up to titles × 6 site domains × pages: 36 for the six default titles. The script checks the remaining quota first and stops if the run might not fit. Smoke mode uses 1 search.
+Google result pages (about 10 results each) to read per title and ATS site; default 1. Each page costs one SerpApi search, so a run uses up to titles × 6 site domains × pages: 36 for the six default titles. The script checks the remaining quota first and skips the Google searches if they might not fit; tracked companies are still checked. Smoke mode uses 1 search.
 
 Examples:
 
@@ -96,11 +96,11 @@ python3 job_scraper.py --mode full
 ## Relevance
 
 A scraped job is kept if any of these is true:
-- its title contains a keyword: data, analytics, AI, ML, machine learning, BI, or business intelligence ("data center" and "data entry" don't count);
+- its title contains a keyword: data, analytics, AI, ML, machine learning, artificial intelligence, GenAI, LLM, BI, or business intelligence ("data center" and "data entry" don't count);
 - its title contains a phrase passed with `--title`;
 - its full description names at least two stack tools: dbt, Snowflake, Hex, Fivetran, BigQuery, Looker, Databricks, Airflow, Redshift, or Tableau.
 
-Edit `TITLE_KEYWORDS_RE`, `STACK_TOOLS`, and `MIN_STACK_TOOLS` in `job_scraper.py` to change this. Skipped jobs are listed in the run output.
+Edit `TITLE_KEYWORDS_RE`, `STACK_TOOLS`, and `MIN_STACK_TOOLS` in `job_scraper.py` to change this. Skipped search results are listed in the run output; for tracked companies it shows how many jobs were relevant.
 
 To dismiss a job for good, delete its row from `Jobs`. The `Seen Jobs` tab remembers every saved posting, so it won't be added again. To allow one back, delete it from both tabs.
 
