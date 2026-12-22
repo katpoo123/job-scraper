@@ -1,11 +1,11 @@
 # job-scraper
 
-Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings via the Brave Search API, scrapes each posting for details, and appends new results to a Google Sheet.
+Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings on Google (through [SerpApi](https://serpapi.com)), scrapes each posting for details, and appends new results to a Google Sheet.
 
 ## How it works
 
-1. **Search** — for each (search term × ATS site) combination, queries Brave Search with a `site:` filter (e.g. `site:jobs.ashbyhq.com "head of data"`), paging through results.
-2. **Validate & dedupe** — filters results down to URLs that match each platform's individual-job-posting pattern, then drops any URL already present in the Google Sheet.
+1. **Search** — for each (search term × ATS site) combination, queries Google through SerpApi with a `site:` filter (e.g. `site:jobs.ashbyhq.com "head of data"`).
+2. **Validate & dedupe** — filters results down to URLs that match each platform's individual-job-posting pattern, strips tracking parameters, then drops any job already present in the Google Sheet.
 3. **Scrape** — for each new URL, extracts title, company, location, remote status, salary, and description:
    - **Ashby**, **Workday**, and **Rippling** postings are JavaScript apps, so these are rendered with Playwright (headless Chromium) before parsing.
    - **Greenhouse** and **Lever** postings are server-rendered, so these are fetched directly with `requests` + BeautifulSoup.
@@ -22,9 +22,9 @@ pip install -r requirements.txt
 playwright install chromium
 ```
 
-### 2. Get a Brave Search API key
+### 2. Get a SerpApi key
 
-Sign up at [api.search.brave.com](https://api.search.brave.com) and grab an API key from the dashboard.
+Sign up at [serpapi.com](https://serpapi.com) and copy the API key from the dashboard. The free plan includes 250 searches a month; see [`--pages`](#--pages) for how many a run uses.
 
 ### 3. Create a Google Cloud service account
 
@@ -37,7 +37,7 @@ Sign up at [api.search.brave.com](https://api.search.brave.com) and grab an API 
 
 | Variable | Required | Description |
 |---|---|---|
-| `BRAVE_API_KEY` | Yes | Brave Search API key from step 2. |
+| `SERPAPI_API_KEY` | Yes | SerpApi key from step 2. |
 | `GOOGLE_SHEET_ID` | Yes | The ID from the target sheet's URL (`.../spreadsheets/d/<THIS_PART>/edit`). |
 | `GOOGLE_APPLICATION_CREDENTIALS` | No | Path to the service account key, if not `credentials.json` in the project root. |
 | `LLM_MODEL` | No | Ollama model for the [LLM segmentation columns](#llm-segmentation). Default `gemma3:4b`. |
@@ -49,16 +49,16 @@ These can go in a `.env` file in the repo root — the script loads it automatic
 ## Usage
 
 ```bash
-python3 job_scraper.py --mode <full|incremental|smoke> [--title "..."]
+python3 job_scraper.py --mode <full|incremental|smoke> [--title "..."] [--pages N]
 ```
 
 ### `--mode`
 
 | Mode | Freshness | Search scope | Use for |
 |---|---|---|---|
-| `full` | past year (`py`) | all search terms × all ATS sites | occasional broad sweeps to backfill or catch anything missed |
-| `incremental` (default) | past week (`pw`) | all search terms × all ATS sites | normal scheduled runs |
-| `smoke` | past day (`pd`) | first search term × first ATS site only, 1 page | fast sanity check that search → scrape → sheet-write still works end to end |
+| `full` | past year | all search terms × all ATS sites | occasional broad sweeps to backfill or catch anything missed |
+| `incremental` (default) | past week | all search terms × all ATS sites | normal scheduled runs |
+| `smoke` | past day | first search term × first ATS site only, 1 page | fast sanity check that search → scrape → sheet-write still works end to end |
 
 ### `--title`
 
@@ -69,6 +69,10 @@ python3 job_scraper.py --title "head of data" --title "director of analytics"
 ```
 
 If `--title` is omitted entirely, the search defaults to `["head of data", "lead data scientist", "staff data scientist", "director of analytics"]`. With `--mode smoke`, only the first title is used regardless of how many are supplied (whether from `--title` or the default), since smoke mode is meant to stay fast.
+
+### `--pages`
+
+Google result pages (about 10 results each) to read per title and ATS site; default 1. Each page costs one SerpApi search, so a run uses up to titles × 6 site domains × pages: 24 for the four default titles. The script checks the remaining quota first and stops if the run might not fit. Smoke mode uses 1 search.
 
 Examples:
 
@@ -140,5 +144,5 @@ Set `DEBUG=1` to:
 
 - Only Ashby, Greenhouse, Lever, Workday, and Rippling are supported — other ATS platforms aren't recognized.
 - US-location filtering is heuristic (keyword and state-name matching against the scraped location text), not geocoding — ambiguous locations (e.g. just "Remote") are kept by default.
-- Brave's `offset` parameter caps out at 9, so `MAX_PAGES` can't exceed 10 pages per search query.
+- The past-day/week/year filter uses Google's own date for a page, which can be later than the posting date, so `incremental` runs also surface some older postings.
 - ATS sites are a hardcoded list in the script, not yet exposed as a CLI argument (search terms are, via `--title`).
