@@ -1,9 +1,9 @@
 """
 Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings via
-Brave Search API, scrapes each posting, and appends new results to a Google Sheet.
+Google (through SerpApi), scrapes each posting, and appends new results to a Google Sheet.
 
 Setup:
-  1. Set BRAVE_API_KEY env var (get from https://api.search.brave.com)
+  1. Set SERPAPI_API_KEY env var (get from https://serpapi.com)
   2. Set GOOGLE_SHEET_ID env var
   3. Place a service account JSON key at credentials.json (or set
      GOOGLE_APPLICATION_CREDENTIALS env var to its path)
@@ -15,12 +15,15 @@ file in the repo root; it is auto-loaded at startup, so no manual
 """
 
 import argparse
+import html
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -34,7 +37,7 @@ from dotenv import load_dotenv
 # variables still win over .env values.
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
-BRAVE_API_KEY = os.environ["BRAVE_API_KEY"]
+SERPAPI_API_KEY = os.environ["SERPAPI_API_KEY"]
 SHEET_ID = os.environ["GOOGLE_SHEET_ID"]
 CREDENTIALS_FILE = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "credentials.json")
 
@@ -49,7 +52,7 @@ LLM_MODEL = os.environ.get("LLM_MODEL", "gemma3:4b")
 LLM_CHAT_URL = f"{OLLAMA_URL}/v1/chat/completions"
 LLM_TIMEOUT_SECONDS = 180  # local inference; the first call also loads the model
 
-BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
+SERPAPI_URL = "https://serpapi.com"
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SHEET_HEADERS = [
     "Title", "Company", "Location",
@@ -59,16 +62,16 @@ SHEET_HEADERS = [
 # JSON keys returned by segment_job, in the same order as the sheet columns above
 SEGMENT_FIELDS = ["role_type", "salary_lower", "salary_upper", "office_days", "commute", "tooling", "specialties"]
 
-MAX_PAGES = 10  # Brave's offset param maxes out at 9, so this can't exceed 10
-RESULTS_PER_PAGE = 20
+DEFAULT_PAGES = 1  # Google pages per query; each page costs one SerpApi search
+RESULTS_PER_PAGE = 10  # Google's page size, used to compute the start offset
 DEBUG = os.environ.get("DEBUG", "").lower() in ("1", "true")
 DEBUG_LIMIT_PER_COMBO = 3  # when DEBUG, cap jobs collected per (search term x ATS site)
 
-# Brave freshness filter per --mode: pd=past day, pw=past week, py=past year.
+# Google date filter (tbs) per --mode: qdr:d=past day, qdr:w=past week, qdr:y=past year.
 MODE_FRESHNESS = {
-    "full": "py",
-    "incremental": "pw",
-    "smoke": "pd",
+    "full": "qdr:y",
+    "incremental": "qdr:w",
+    "smoke": "qdr:d",
 }
 
 # Used when --title isn't passed at all.
@@ -147,6 +150,28 @@ def is_valid_job_url(url: str) -> bool:
     return False
 
 
+def clean_job_url(url: str) -> str:
+    """Strip tracking params and application-form suffixes from a search hit."""
+    parts = urlsplit(html.unescape(url))
+    path = re.sub(r"/(apply(/[^/]*)?|application)$", "", parts.path.rstrip("/"))
+    return f"https://{parts.netloc.lower()}{path}"
+
+
+def job_key(url: str) -> str:
+    """Identity of a posting, so URL variants of the same job dedupe together."""
+    url = clean_job_url(url)
+    uuid = _UUID_RE.search(url)
+    if uuid:
+        return uuid.group(0).lower()
+    greenhouse = re.search(r"greenhouse\.io/[^/]+/jobs/(\d+)", url)
+    if greenhouse:
+        return f"greenhouse:{greenhouse.group(1)}"
+    if "myworkdayjobs.com" in url:
+        # Locale and location path segments vary; host + title slug doesn't.
+        return f"{urlsplit(url).netloc}/{url.rsplit('/', 1)[-1]}".lower()
+    return url
+
+
 def detect_ats(url: str) -> str:
     for domain, label in ATS_SITES.items():
         if domain in url:
@@ -155,28 +180,72 @@ def detect_ats(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Brave Search
+# Google search (via SerpApi)
 # ---------------------------------------------------------------------------
 
-def brave_search(query: str, offset: int = 0, freshness: Optional[str] = None) -> list[dict]:
-    headers = {
-        "Accept": "application/json",
-        "Accept-Encoding": "gzip",
-        "X-Subscription-Token": BRAVE_API_KEY,
-    }
+class SearchError(Exception):
+    """A search failed. Messages never contain the request URL (it holds the key)."""
+
+
+def _serpapi_get(path: str, params: dict) -> dict:
+    """GET a SerpApi endpoint, retrying once on network errors and 5xx."""
+    for attempt in range(2):
+        try:
+            resp = requests.get(
+                f"{SERPAPI_URL}/{path}",
+                params={**params, "api_key": SERPAPI_API_KEY},
+                timeout=60,
+            )
+        except requests.RequestException as e:
+            # `from None`: the original exception text includes the URL and key.
+            error = SearchError(f"SerpApi request failed: {type(e).__name__}")
+        else:
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            if resp.ok and isinstance(data, dict):
+                return data
+            detail = data.get("error") if isinstance(data, dict) else "unexpected response"
+            error = SearchError(f"SerpApi error {resp.status_code}: {detail}")
+            if resp.status_code < 500:
+                break
+        if attempt == 0:
+            time.sleep(3)
+    raise error from None
+
+
+def check_search_quota(needed: int) -> None:
+    """Exit before searching if this run could exceed the SerpApi quota (free call)."""
+    try:
+        left = _serpapi_get("account.json", {}).get("total_searches_left")
+    except SearchError as e:
+        sys.exit(str(e))
+    print(f"SerpApi: this run uses up to {needed} search(es); {left} left.")
+    if isinstance(left, int) and left < needed:
+        sys.exit("Not enough SerpApi searches left. Use fewer --title values or --pages.")
+
+
+def google_search(query: str, page: int = 0, freshness: Optional[str] = None) -> tuple[list[str], bool]:
+    """Return (result URLs, whether another page exists) for a zero-based page."""
     params = {
+        "engine": "google",
         "q": query,
-        "count": RESULTS_PER_PAGE,
-        "offset": offset,
-        "search_lang": "en",
-        "country": "us",
+        "hl": "en",
+        "gl": "us",
+        "start": page * RESULTS_PER_PAGE,
+        "filter": 0,  # include results Google would otherwise hide as "similar"
     }
     if freshness:
-        params["freshness"] = freshness
-    resp = requests.get(BRAVE_SEARCH_URL, headers=headers, params=params, timeout=10)
-    resp.raise_for_status()
-    data = resp.json()
-    return data.get("web", {}).get("results", [])
+        params["tbs"] = freshness
+    data = _serpapi_get("search.json", params)
+    # Zero results come back as a 200 with an "error" message; others are real.
+    error = data.get("error")
+    if error and "hasn't returned any results" not in str(error):
+        raise SearchError(f"SerpApi error: {error}")
+    results = data.get("organic_results") or []
+    urls = [r["link"] for r in results if isinstance(r, dict) and r.get("link")]
+    return urls, bool((data.get("serpapi_pagination") or {}).get("next"))
 
 
 # ---------------------------------------------------------------------------
@@ -1061,7 +1130,19 @@ def parse_args() -> argparse.Namespace:
             f"{DEFAULT_SEARCH_TERMS!r} if omitted."
         ),
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--pages",
+        type=int,
+        default=DEFAULT_PAGES,
+        help=(
+            "Google result pages (about 10 results each) per title and ATS site. "
+            "Each page costs one SerpApi search. Default %(default)s; smoke always uses 1."
+        ),
+    )
+    args = parser.parse_args()
+    if args.pages < 1:
+        parser.error("--pages must be at least 1")
+    return args
 
 
 def main():
@@ -1072,9 +1153,10 @@ def main():
     title_terms = args.title if args.title else DEFAULT_SEARCH_TERMS
     search_terms = title_terms[:1] if args.mode == "smoke" else title_terms
     ats_domains = list(ATS_SITES)[:1] if args.mode == "smoke" else list(ATS_SITES)
-    mode_max_pages = 1 if args.mode == "smoke" else MAX_PAGES
+    max_pages = 1 if args.mode == "smoke" or DEBUG else args.pages
 
     print(f"Mode: {args.mode} (freshness={freshness or 'none'})")
+    check_search_quota(len(search_terms) * len(ats_domains) * max_pages)
     check_llm()
     print("Connecting to Google Sheet...")
     worksheet = get_sheet(SHEET_ID)
@@ -1083,32 +1165,35 @@ def main():
 
     # Collect new URLs across all (search term × ATS site) combos, deduped
     new_urls: list[str] = []
-    seen: set[str] = set(existing_urls)
+    seen: set[str] = {job_key(u) for u in existing_urls}
+    failed_searches = 0
 
     for term in search_terms:
         for domain in ats_domains:
             combo_count = 0
             query = f'site:{domain} "{term}"'
-            max_pages = 1 if DEBUG else mode_max_pages
             for search_page in range(max_pages):
                 if DEBUG and combo_count >= DEBUG_LIMIT_PER_COMBO:
                     break
-                offset = search_page  # Brave's offset is a page index (max 9), not a result index
-                print(f'Searching: {query} (offset {offset})...')
-                results = brave_search(query, offset=offset, freshness=freshness)
-                first_url = results[0].get("url", "") if results else ""
-                print(f"  Got {len(results)} result(s). First URL: {first_url}")
-                if not results:
+                print(f'Searching: {query} (page {search_page + 1})...')
+                try:
+                    results, has_more = google_search(query, page=search_page, freshness=freshness)
+                except SearchError as e:
+                    # Keep going: jobs already found should still be scraped.
+                    failed_searches += 1
+                    print(f"  Search failed: {e}")
                     break
-                for r in results:
+                print(f"  Got {len(results)} result(s). First URL: {results[0] if results else ''}")
+                for result_url in results:
                     if DEBUG and combo_count >= DEBUG_LIMIT_PER_COMBO:
                         break
-                    url = r.get("url", "")
-                    if is_valid_job_url(url) and url not in seen:
-                        seen.add(url)
+                    url = clean_job_url(result_url)
+                    if is_valid_job_url(url) and job_key(url) not in seen:
+                        seen.add(job_key(url))
                         new_urls.append(url)
                         combo_count += 1
-                time.sleep(1)
+                if not has_more:
+                    break
 
     print(f"\nFound {len(new_urls)} new job URL(s) to scrape.")
     today = date.today().isoformat()
@@ -1160,6 +1245,8 @@ def main():
         print(f"Appended {appended} new job(s) to the sheet.")
     else:
         print("No new jobs to add.")
+    if failed_searches:
+        sys.exit(f"{failed_searches} search(es) failed, so this run may have missed jobs.")
 
 
 if __name__ == "__main__":
