@@ -9,7 +9,7 @@ Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings via the Br
 3. **Scrape** — for each new URL, extracts title, company, location, remote status, salary, and description:
    - **Ashby**, **Workday**, and **Rippling** postings are JavaScript apps, so these are rendered with Playwright (headless Chromium) before parsing.
    - **Greenhouse** and **Lever** postings are server-rendered, so these are fetched directly with `requests` + BeautifulSoup.
-   - Non-US postings are filtered out based on location text (see [Known limitations](#known-limitations)).
+   - Non-US postings are filtered out by country where the page gives one, otherwise by location text (see [Known limitations](#known-limitations)).
 4. **Segment** — if [Ollama](https://ollama.com) is running locally with the model pulled, each scraped posting is classified by Gemma (open-weight, run on your own machine — free, nothing sent to a third party) into fit columns: management vs IC, salary range (lower/upper), office days, commute from Oakland, tooling modernity, and specialties. Without Ollama these columns are left blank.
 5. **Write** — appends new rows to the `Jobs` worksheet in the target Google Sheet.
 
@@ -139,6 +139,6 @@ Set `DEBUG=1` to:
 ## Known limitations
 
 - Only Ashby, Greenhouse, Lever, Workday, and Rippling are supported — other ATS platforms aren't recognized.
-- US-location filtering is heuristic (keyword and state-name matching against the scraped location text), not geocoding — ambiguous locations (e.g. just "Remote") are kept by default.
+- US-location filtering is heuristic, not geocoding: it matches the scraped location against built-in lists of countries, major foreign cities and US states. A posting is kept if any of its locations is in the US, or if none is recognized (e.g. just "Remote", or a small foreign town with no country). Skipped postings are logged with their location; add missing places to `_FOREIGN_PLACES` in `job_scraper.py` and check with `python3 -m unittest test_locations`.
 - Brave's `offset` parameter caps out at 9, so `MAX_PAGES` can't exceed 10 pages per search query.
 - ATS sites are a hardcoded list in the script, not yet exposed as a CLI argument (search terms are, via `--title`).

@@ -19,6 +19,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Optional
 
@@ -196,30 +197,329 @@ def _extract_jsonld(soup: BeautifulSoup) -> dict:
     return {}
 
 
-NON_US_MARKERS = [
-    "canada", "united kingdom", "uk", "england", "scotland", "wales", "ireland",
-    "germany", "france", "spain", "portugal", "italy", "netherlands", "belgium",
-    "switzerland", "sweden", "norway", "denmark", "finland", "poland", "austria",
-    "india", "china", "japan", "singapore", "philippines", "australia",
-    "new zealand", "mexico", "brazil", "argentina", "colombia", "chile",
-    "emea", "apac", "latam", "europe", "asia",
-]
+# Non-US places by ISO country code: "country names: cities and regions".
+# Places whose bare name is as likely to be American (Birmingham, Cambridge,
+# San Jose, ...) are left out on purpose: they are caught when the country is
+# given, and kept otherwise.
+_FOREIGN_PLACES = {
+    "AE": "united arab emirates, uae: dubai, abu dhabi, sharjah",
+    "AF": "afghanistan: kabul",
+    "AL": "albania: tirana",
+    "AM": "armenia: yerevan",
+    "AO": "angola: luanda",
+    "AR": "argentina: buenos aires, cordoba, rosario, mendoza",
+    "AT": "austria: vienna, graz, linz, salzburg, innsbruck",
+    "AU": "australia: sydney, melbourne, brisbane, perth, adelaide, canberra, hobart, "
+          "new south wales, queensland, tasmania, south australia, western australia, australian capital territory",
+    "AZ": "azerbaijan: baku",
+    "BA": "bosnia: sarajevo",
+    "BD": "bangladesh: dhaka",
+    "BE": "belgium: brussels, antwerp, ghent, leuven",
+    "BG": "bulgaria: sofia, plovdiv, varna",
+    "BH": "bahrain: manama",
+    "BO": "bolivia: la paz",
+    "BR": "brazil, brasil: sao paulo, rio de janeiro, belo horizonte, brasilia, curitiba, "
+          "porto alegre, florianopolis, recife, campinas, fortaleza",
+    "BY": "belarus: minsk",
+    "CA": "canada: toronto, montreal, vancouver, ottawa, calgary, edmonton, winnipeg, "
+          "mississauga, kitchener, waterloo, markham, halifax, saskatoon, quebec, ontario, "
+          "british columbia, alberta, manitoba, saskatchewan, nova scotia, new brunswick, "
+          "newfoundland, prince edward island",
+    "CH": "switzerland: zurich, geneva, basel, lausanne, bern, zug",
+    "CL": "chile: santiago",
+    "CM": "cameroon: douala",
+    "CN": "china: beijing, shanghai, shenzhen, guangzhou, hangzhou, chengdu, suzhou, nanjing, wuhan",
+    "CO": "colombia: bogota, medellin, barranquilla",
+    "CR": "costa rica: heredia",
+    "CU": "cuba: havana",
+    "CY": "cyprus: nicosia, limassol, larnaca",
+    "CZ": "czech republic, czechia: prague, brno, ostrava",
+    "DE": "germany, deutschland: berlin, munich, hamburg, frankfurt, cologne, stuttgart, "
+          "dusseldorf, leipzig, dresden, nuremberg, karlsruhe, bavaria",
+    "DK": "denmark: copenhagen, kobenhavn, aarhus, odense",
+    "DO": "dominican republic: santo domingo",
+    "DZ": "algeria: algiers",
+    "EC": "ecuador: quito, guayaquil",
+    "EE": "estonia: tallinn, tartu",
+    "EG": "egypt: cairo, giza",
+    "ES": "spain, espana: madrid, barcelona, malaga, seville, bilbao, zaragoza, catalonia",
+    "ET": "ethiopia: addis ababa",
+    "FI": "finland: helsinki, espoo, tampere",
+    "FR": "france: paris, lyon, marseille, toulouse, bordeaux, lille, nantes, grenoble, "
+          "sophia antipolis, ile-de-france",
+    "GB": "united kingdom, uk, great britain, britain, england, scotland, wales, northern ireland: "
+          "london, manchester, edinburgh, glasgow, bristol, leeds, liverpool, belfast, cardiff, "
+          "sheffield, nottingham",
+    "GE": "republic of georgia: tbilisi, batumi",
+    "GH": "ghana: accra",
+    "GR": "greece: athens, thessaloniki",
+    "GT": "guatemala",
+    "HK": "hong kong",
+    "HN": "honduras: tegucigalpa",
+    "HR": "croatia: zagreb",
+    "HU": "hungary: budapest",
+    "ID": "indonesia: jakarta, bali, bandung, surabaya",
+    "IE": "ireland: dublin, cork, galway, limerick",
+    "IL": "israel: tel aviv, tel-aviv, jerusalem, haifa, herzliya",
+    "IN": "india: bangalore, bengaluru, hyderabad, mumbai, pune, chennai, new delhi, delhi, "
+          "gurgaon, gurugram, noida, kolkata, ahmedabad, jaipur, kochi, karnataka, "
+          "maharashtra, tamil nadu, telangana, haryana, uttar pradesh",
+    "IQ": "iraq: baghdad",
+    "IR": "iran: tehran",
+    "IS": "iceland: reykjavik",
+    "IT": "italy, italia: milan, milano, rome, turin, bologna",
+    "JM": "jamaica",
+    "JO": "jordan: amman",
+    "JP": "japan: tokyo, osaka, kyoto, yokohama, fukuoka, nagoya",
+    "KE": "kenya: nairobi, mombasa",
+    "KH": "cambodia: phnom penh",
+    "KR": "south korea, republic of korea, korea: seoul, busan, incheon, pangyo, seongnam",
+    "KW": "kuwait",
+    "KZ": "kazakhstan: almaty, astana",
+    "LB": "lebanon: beirut",
+    "LK": "sri lanka: colombo",
+    "LT": "lithuania: vilnius, kaunas",
+    "LU": "luxembourg",
+    "LV": "latvia: riga",
+    "MA": "morocco: casablanca, rabat, marrakech",
+    "MD": "moldova: chisinau",
+    "ME": "montenegro: podgorica",
+    "MK": "north macedonia, macedonia: skopje",
+    "MM": "myanmar: yangon",
+    "MN": "mongolia: ulaanbaatar",
+    "MT": "malta: valletta, sliema",
+    "MU": "mauritius",
+    "MX": "mexico: mexico city, ciudad de mexico, cdmx, guadalajara, monterrey, tijuana, "
+          "queretaro, jalisco, nuevo leon",
+    "MY": "malaysia: kuala lumpur, penang, selangor, petaling jaya, johor",
+    "NG": "nigeria: lagos, abuja",
+    "NI": "nicaragua: managua",
+    "NL": "netherlands: amsterdam, rotterdam, the hague, utrecht, eindhoven, delft",
+    "NO": "norway: oslo, bergen, trondheim, stavanger",
+    "NP": "nepal: kathmandu",
+    "NZ": "new zealand: auckland, christchurch",
+    "OM": "oman: muscat",
+    "PA": "panama",
+    "PE": "peru: lima",
+    "PH": "philippines: manila, makati, taguig, quezon city, cebu",
+    "PK": "pakistan: karachi, lahore, islamabad",
+    "PL": "poland, polska: warsaw, krakow, wroclaw, gdansk, poznan, lodz, katowice",
+    "PT": "portugal: lisbon, lisboa, porto, braga",
+    "PY": "paraguay: asuncion",
+    "QA": "qatar: doha",
+    "RO": "romania: bucharest, cluj, cluj-napoca, iasi, timisoara, brasov",
+    "RS": "serbia: belgrade, novi sad",
+    "RU": "russia: moscow",
+    "RW": "rwanda: kigali",
+    "SA": "saudi arabia, ksa: riyadh, jeddah, dammam",
+    "SE": "sweden: stockholm, gothenburg, malmo, uppsala",
+    "SG": "singapore",
+    "SI": "slovenia: ljubljana",
+    "SK": "slovakia: bratislava, kosice",
+    "SN": "senegal: dakar",
+    "SV": "el salvador: san salvador",
+    "TH": "thailand: bangkok, chiang mai, phuket",
+    "TN": "tunisia: tunis",
+    "TR": "turkey, turkiye: istanbul, ankara, izmir",
+    "TT": "trinidad and tobago, trinidad",
+    "TW": "taiwan: taipei, hsinchu",
+    "TZ": "tanzania: dar es salaam",
+    "UA": "ukraine: kyiv, kiev, lviv, kharkiv",
+    "UG": "uganda: kampala",
+    "UY": "uruguay: montevideo",
+    "UZ": "uzbekistan: tashkent",
+    "VE": "venezuela: caracas",
+    "VN": "vietnam, viet nam: ho chi minh city, hanoi, ha noi, da nang, saigon",
+    "XK": "kosovo: pristina",
+    "ZA": "south africa: cape town, johannesburg, pretoria, durban",
+    "ZM": "zambia: lusaka",
+    "ZW": "zimbabwe: harare",
+    # Smaller countries, by name only
+    "AD": "andorra", "BB": "barbados", "BJ": "benin", "BM": "bermuda", "BN": "brunei", "BS": "bahamas",
+    "BT": "bhutan", "BW": "botswana", "BZ": "belize", "CD": "congo", "CI": "ivory coast, cote d'ivoire",
+    "FJ": "fiji", "GA": "gabon", "GI": "gibraltar", "GM": "gambia", "GY": "guyana", "HT": "haiti",
+    "IM": "isle of man", "KG": "kyrgyzstan", "KY": "cayman islands", "LA": "laos", "LI": "liechtenstein",
+    "LR": "liberia", "LY": "libya", "MC": "monaco", "MG": "madagascar", "ML": "mali", "MO": "macau, macao",
+    "MV": "maldives", "MW": "malawi", "MZ": "mozambique", "NA": "namibia", "PG": "papua new guinea",
+    "PS": "palestine", "SD": "sudan", "SL": "sierra leone", "SO": "somalia", "SR": "suriname",
+    "SY": "syria", "TG": "togo", "TJ": "tajikistan", "TM": "turkmenistan", "YE": "yemen",
+    # Not a country: regions that exclude the US
+    "": "emea, apac, latam, anz, mena, dach, benelux, nordics, baltics, europe, european union, "
+        "asia, africa, middle east, latin america, south america, central america, oceania",
+}
+
+# Uppercase codes that mean "not the US" when they stand alone between
+# separators ("Gdynia, PL", "Toronto, ON"). Codes that double as state
+# abbreviations (CA, IN, DE, ...) are resolved from their neighbours instead,
+# and ET/PT/NA are left out because they usually mean a US time zone or North
+# America.
+_FOREIGN_CODES = {c: c for c in _FOREIGN_PLACES if c and c not in STATE_ABBREVS and c not in ("ET", "PT", "NA")}
+_FOREIGN_CODES.update({c: "CA" for c in ("ON", "QC", "BC", "AB", "MB", "SK", "NS", "NB", "CAN")})
+_FOREIGN_CODES.update({c: "AU" for c in ("NSW", "VIC", "QLD", "AUS")})
+_FOREIGN_CODES.update({
+    "GBR": "GB", "IND": "IN", "DEU": "DE", "FRA": "FR", "ESP": "ES", "MEX": "MX", "BRA": "BR",
+    "IRL": "IE", "NLD": "NL", "POL": "PL", "SGP": "SG", "JPN": "JP", "CHN": "CN", "ISR": "IL",
+    "EU": "",
+})
+
+# Foreign state/province codes that collide with a US state ("Perth, WA").
+_FOREIGN_SUBDIVISIONS = {"AU": {"WA"}, "IN": {"TN"}, "BR": {"SC", "PA", "MA"}}
+
+# Only needed where a US city is listed next to foreign places without its
+# state ("San Francisco, London"); an unknown place on its own is kept anyway.
+_US_CITIES = (
+    "san francisco, sf, bay area, silicon valley, los angeles, san diego, oakland, "
+    "berkeley, palo alto, menlo park, mountain view, sunnyvale, santa clara, redwood city, "
+    "san mateo, sacramento, irvine, santa monica, seattle, bellevue, redmond, portland, denver, "
+    "boulder, salt lake city, phoenix, scottsdale, las vegas, austin, dallas, houston, "
+    "san antonio, chicago, minneapolis, detroit, ann arbor, columbus, cincinnati, cleveland, "
+    "pittsburgh, philadelphia, boston, brooklyn, manhattan, nyc, jersey city, baltimore, "
+    "arlington, raleigh, durham, charlotte, atlanta, nashville, miami, tampa, orlando, "
+    "st. louis, kansas city, milwaukee, madison, indianapolis"
+)
+
+
+def _split_names(names: str) -> list[str]:
+    return [n.strip() for n in names.split(",") if n.strip()]
+
+
+_FOREIGN_COUNTRIES: dict[str, str] = {}  # name -> ISO code
+_FOREIGN_CITIES: dict[str, str] = {}
+for _code, _names in _FOREIGN_PLACES.items():
+    _countries, _, _cities = _names.partition(":")
+    _FOREIGN_COUNTRIES.update({n: _code for n in _split_names(_countries)})
+    _FOREIGN_CITIES.update({n: _code for n in _split_names(_cities)})
+
+
+def _any_of(names) -> str:
+    """Regex alternation, longest first so "new mexico" beats "mexico"."""
+    return "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+
+
+# Alternatives at the same position are tried left to right, and whole words
+# only, so "New Mexico" and "Indiana" never read as Mexico and India.
+_PLACE_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"(?P<us>(?i:united states|u\.s\.a\.?|u\.s\.?|usa|us|puerto rico|north america|americas|amer))"
+    rf"|(?P<state>(?i:{_any_of(US_STATES)}|new england))"
+    rf"|(?P<us_city>(?i:{_any_of(_split_names(_US_CITIES))}))"
+    rf"|(?P<place>(?i:{_any_of(list(_FOREIGN_COUNTRIES) + list(_FOREIGN_CITIES))}))"
+    rf"|(?P<abbr>{_any_of(STATE_ABBREVS)})"
+    rf"|(?P<code>(?:(?<=^)|(?<=[,(\-–—]\s)|(?<=[,(\-–—]))(?:{_any_of(_FOREIGN_CODES)})(?=\s*(?:$|[,)\-–—])))"
+    r")(?!\w)"
+)
+_LOCATION_SEPARATOR_RE = re.compile(r"[;|/•·\n]|\s(?:or|and)\s|&", re.IGNORECASE)
+
+
+def _country_name(value) -> str:
+    """Country text from a JSON-LD addressCountry (string or Country object).
+
+    Foreign ISO codes are spelled out, because "CA", "IN" or "DE" next to a
+    city reads as a US state.
+    """
+    if isinstance(value, dict):
+        value = value.get("name")
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    code = value.upper()
+    if code not in _FOREIGN_PLACES:
+        code = _FOREIGN_CODES.get(code, "") if len(code) == 3 else ""
+    if code:
+        name = _split_names(_FOREIGN_PLACES[code].partition(":")[0])[0]
+        return name.title()
+    return value
+
+
+def _segment_is_us(segment: str) -> Optional[bool]:
+    """True/False for one location, or None if it names no known place."""
+    hits = []  # (kind, ISO country code for foreign places, matched text, start)
+    for m in _PLACE_RE.finditer(segment):
+        kind, text = m.lastgroup, m.group(0)
+        code = None
+        if kind == "place":
+            name = text.lower()
+            kind = "country" if name in _FOREIGN_COUNTRIES else "city"
+            code = _FOREIGN_COUNTRIES[name] if kind == "country" else _FOREIGN_CITIES[name]
+        elif kind == "code":
+            code = _FOREIGN_CODES[text]
+        hits.append((kind, code, text, m.start()))
+
+    if any(kind in ("us", "us_city") for kind, _, _, _ in hits):
+        return True
+
+    for i, (kind, _, text, start) in enumerate(hits):
+        if kind not in ("state", "abbr"):
+            continue
+        before = hits[i - 1] if i else None
+        after = hits[i + 1] if i + 1 < len(hits) else None
+        # A state abbreviation can also be a country code; so can "Georgia".
+        as_country = text if kind == "abbr" else {"georgia": "GE"}.get(text.lower())
+        if before and before[1]:
+            if before[2].lower() == "ontario" and not segment[:before[3]].rstrip().endswith(","):
+                return True  # "Ontario, CA" is a Californian city
+            if before[1] == as_country:
+                continue  # "Bangalore, IN"
+            if text in _FOREIGN_SUBDIVISIONS.get(before[1], ()):
+                continue  # "Perth, WA"
+        if kind == "abbr" and after:
+            if after[0] == "country":
+                continue  # "Milan, MI, Italy"
+            if after[1] == as_country and not segment[:start].strip(" ("):
+                continue  # "IN - Bangalore"
+        return True  # includes "Paris, TX" and "Dublin, Ohio"
+
+    return False if hits else None
 
 
 def is_us_location(location: str) -> bool:
-    """Best-effort check that a job's location is US-based (or unspecified)."""
+    """Best-effort check that a job's location is US-based (or unspecified).
+
+    True if any listed location is in the US, or if none is recognized as
+    foreign ("Remote", an empty string, a small town with no country).
+    """
     if not location:
         return True  # unknown — don't drop for lack of data
-    loc = location.lower()
-    if any(marker in loc for marker in ["united states", "usa", "u.s.a", "u.s."]):
-        return True
-    if any(re.search(rf"\b{re.escape(abbr)}\b", location) for abbr in STATE_ABBREVS):
-        return True
-    if any(state in loc for state in US_STATES):
-        return True
-    if any(marker in loc for marker in NON_US_MARKERS):
-        return False
-    return True  # ambiguous (e.g. just "Remote") — keep by default
+    # Strip accents: "São Paulo" -> "Sao Paulo", "Kraków" -> "Krakow"
+    text = unicodedata.normalize("NFKD", location.translate(str.maketrans("øØłŁ", "oOlL")))
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    verdicts = [_segment_is_us(part) for part in _LOCATION_SEPARATOR_RE.split(text)]
+    return True in verdicts or False not in verdicts
+
+
+def _join_locations(locations: list[str]) -> str:
+    """Join a posting's locations for the sheet, dropping repeats.
+
+    US ones go first so the 200-character cap can't hide them from the filter.
+    """
+    unique = [loc for loc in dict.fromkeys(locations) if loc]
+    return "; ".join(sorted(unique, key=lambda loc: not is_us_location(loc)))[:200]
+
+
+def _jsonld_locations(jsonld: dict) -> list[str]:
+    """Every location in a JobPosting's JSON-LD, with its country if given."""
+    def as_list(value) -> list:
+        return value if isinstance(value, list) else [value] if value else []
+
+    locations = []
+    for place in as_list(jsonld.get("jobLocation")):
+        addr = place.get("address") if isinstance(place, dict) else None
+        if isinstance(addr, dict):
+            parts = [addr.get("addressLocality"), addr.get("addressRegion"), _country_name(addr.get("addressCountry"))]
+            locations.append(", ".join(p for p in parts if p and isinstance(p, str)))
+        elif isinstance(addr, str):
+            locations.append(addr)
+    locations = [loc for loc in locations if loc]
+
+    # Where remote applicants may live. Ashby gives a remote job's main office
+    # in jobLocation and the other eligible countries only here.
+    eligible = [_country_name(req) for req in as_list(jsonld.get("applicantLocationRequirements"))]
+    eligible = [loc for loc in eligible if loc]
+    if not locations:
+        return eligible
+    if not is_us_location("; ".join(locations)):
+        locations += [loc for loc in eligible if is_us_location(loc)]
+    return locations
 
 
 def _salary_from_text(text: str) -> str:
@@ -365,25 +665,7 @@ def _ashby_company(soup: BeautifulSoup, url: str, jsonld: dict) -> str:
 
 
 def _ashby_location_remote(soup: BeautifulSoup, jsonld: dict) -> tuple[str, str]:
-    location_text = ""
-
-    jl = jsonld.get("jobLocation", {})
-    if isinstance(jl, dict):
-        addr = jl.get("address", {})
-        if isinstance(addr, dict):
-            parts = [addr.get("addressLocality", ""), addr.get("addressRegion", ""), addr.get("addressCountry", "")]
-            location_text = ", ".join(p for p in parts if p)
-    elif isinstance(jl, list) and jl:
-        addr = jl[0].get("address", {})
-        parts = [addr.get("addressLocality", ""), addr.get("addressRegion", "")]
-        location_text = ", ".join(p for p in parts if p)
-
-    if not location_text:
-        alr = jsonld.get("applicantLocationRequirements")
-        if alr:
-            if isinstance(alr, list):
-                alr = alr[0]
-            location_text = alr.get("name", "") if isinstance(alr, dict) else str(alr)
+    location_text = _join_locations(_jsonld_locations(jsonld))
 
     if not location_text:
         og_desc = soup.find("meta", property="og:description")
@@ -488,7 +770,7 @@ def scrape_greenhouse_job(url: str) -> dict:
         remote = "Yes" if re.search(r"\bremote\b", location_raw, re.IGNORECASE) else "No"
 
     if not is_us_location(location_raw):
-        return {}
+        return _skip(f"non-US location ({location_raw})")
     salary = _extract_salary(soup, jsonld)
 
     # Description
@@ -567,7 +849,7 @@ def scrape_lever_job(url: str) -> dict:
         remote = "Yes" if re.search(r"\bremote\b", location_raw, re.IGNORECASE) else "No"
 
     if not is_us_location(location_raw):
-        return {}
+        return _skip(f"non-US location ({location_raw})")
     salary = _extract_salary(soup, jsonld)
 
     # Description — JSON-LD carries the full posting; Lever's current markup
@@ -659,15 +941,17 @@ def scrape_workday_job(page: Page, url: str) -> dict:
 
     # Location
     location_raw, remote = _ashby_location_remote(soup, jsonld)
-    if not location_raw:
+    # JSON-LD names only the primary location; the page lists all of them.
+    if not location_raw or not is_us_location(location_raw):
         tag = soup.select_one('[data-automation-id="locations"]')
         if tag:
-            location_raw = tag.get_text(" ", strip=True)[:200]
+            listed = [dd.get_text(" ", strip=True) for dd in tag.find_all("dd")] or [tag.get_text(" ", strip=True)]
+            location_raw = _join_locations([location_raw] + listed)
             if re.search(r"\bremote\b", location_raw, re.IGNORECASE):
                 remote = "Yes"
 
     if not is_us_location(location_raw):
-        return {}
+        return _skip(f"non-US location ({location_raw})")
     salary = _extract_salary(soup, jsonld)
 
     # Description
@@ -724,7 +1008,7 @@ def scrape_rippling_job(page: Page, url: str) -> dict:
     job = _rippling_from_next_data(soup)
     if job:
         if not is_us_location(job["location"]):
-            return {}
+            return _skip(f"non-US location ({job['location']})")
         return job
 
     jsonld = _extract_jsonld(soup)
@@ -747,7 +1031,7 @@ def scrape_rippling_job(page: Page, url: str) -> dict:
 
     location_raw, remote = _ashby_location_remote(soup, jsonld)
     if not is_us_location(location_raw):
-        return {}
+        return _skip(f"non-US location ({location_raw})")
     salary = _extract_salary(soup, jsonld)
     description = _ashby_description(soup, jsonld)
 
@@ -784,7 +1068,7 @@ def _rippling_from_next_data(soup: BeautifulSoup) -> dict:
         return {}
 
     locations = [loc for loc in (post.get("workLocations") or []) if isinstance(loc, str)]
-    location = "; ".join(locations)[:200]
+    location = _join_locations(locations)
 
     pay_ranges = [p for p in (post.get("payRangeDetails") or []) if isinstance(p, dict)]
     remote = "Yes" if (
