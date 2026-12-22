@@ -89,6 +89,25 @@ DEFAULT_SEARCH_TERMS = [
 TRACKED_WORKSHEET = "Tracked Companies"
 TRACKED_HEADERS = ["Company", "Job Board Link"]
 
+# Sheet tab remembering every job ever saved, so rows deleted from Jobs stay gone.
+SEEN_WORKSHEET = "Seen Jobs"
+SEEN_HEADERS = ["URL"]
+
+# A job is relevant if its title has any of these words, or its description
+# names at least MIN_STACK_TOOLS of the STACK_TOOLS (case-sensitive, since
+# "Hex" and "Looker" are also ordinary words).
+TITLE_KEYWORDS_RE = re.compile(
+    r"\b(data(?!\s+(?:center|centre|entry))|analytics?|ai|ml|machine learning|"
+    r"business intelligence|bi)\b",
+    re.IGNORECASE,
+)
+STACK_TOOLS = [
+    "dbt", "Snowflake", "Hex", "Fivetran", "BigQuery", "Looker",
+    "Databricks", "Airflow", "Redshift", "Tableau",
+]
+MIN_STACK_TOOLS = 2
+DESCRIPTION_LIMIT = 5000  # characters saved to the sheet and sent to the LLM
+
 # Maps URL domain fragment → ATS label written to the sheet
 ATS_SITES = {
     "jobs.ashbyhq.com": "Ashby",
@@ -177,6 +196,18 @@ def job_key(url: str) -> str:
         # Locale and location path segments vary; host + title slug doesn't.
         return f"{urlsplit(url).netloc}/{url.rsplit('/', 1)[-1]}".lower()
     return url
+
+
+def is_relevant(job: dict, titles: list[str]) -> bool:
+    """Loose fit check: a title keyword, a requested title, or enough of the stack."""
+    title = job.get("title", "")
+    if TITLE_KEYWORDS_RE.search(title):
+        return True
+    if any(t.lower() in title.lower() for t in titles):
+        return True
+    description = job.get("description", "")
+    tools = [t for t in STACK_TOOLS if re.search(rf"\b{re.escape(t)}\b", description)]
+    return len(tools) >= MIN_STACK_TOOLS
 
 
 def detect_ats(url: str) -> str:
@@ -567,14 +598,14 @@ def _ashby_location_remote(soup: BeautifulSoup, jsonld: dict) -> tuple[str, str]
 
 def _ashby_description(soup: BeautifulSoup, jsonld: dict) -> str:
     if jsonld.get("description"):
-        return BeautifulSoup(jsonld["description"], "html.parser").get_text(" ", strip=True)[:5000]
+        return BeautifulSoup(jsonld["description"], "html.parser").get_text(" ", strip=True)
     for selector in ["[class*='description']", "[class*='Description']", "[class*='job-details']", "[class*='JobDetails']", "article", "main"]:
         tag = soup.select_one(selector)
         if tag:
             text = tag.get_text(" ", strip=True)
             if len(text) > 200:
-                return text[:5000]
-    return soup.get_text(" ", strip=True)[:5000]
+                return text
+    return soup.get_text(" ", strip=True)
 
 
 # ---------------------------------------------------------------------------
@@ -646,14 +677,14 @@ def scrape_greenhouse_job(url: str) -> dict:
     # Description
     description = ""
     if jsonld.get("description"):
-        description = BeautifulSoup(jsonld["description"], "html.parser").get_text(" ", strip=True)[:5000]
+        description = BeautifulSoup(jsonld["description"], "html.parser").get_text(" ", strip=True)
     else:
         for sel in ["#content", ".job__description", "[class*='job-description']", "article", "main"]:
             tag = soup.select_one(sel)
             if tag:
                 text = tag.get_text(" ", strip=True)
                 if len(text) > 200:
-                    description = text[:5000]
+                    description = text
                     break
 
     return {
@@ -727,14 +758,14 @@ def scrape_lever_job(url: str) -> dict:
     # and no longer uses the .posting-description class.
     description = ""
     if jsonld.get("description"):
-        description = BeautifulSoup(jsonld["description"], "html.parser").get_text(" ", strip=True)[:5000]
+        description = BeautifulSoup(jsonld["description"], "html.parser").get_text(" ", strip=True)
     else:
         for sel in ['[data-qa="job-description"]', ".posting-description", '[data-qa="posting-description"]', ".posting-page", "main"]:
             tag = soup.select_one(sel)
             if tag:
                 text = tag.get_text(" ", strip=True)
                 if len(text) > 200:
-                    description = text[:5000]
+                    description = text
                     break
 
     return {
@@ -826,7 +857,7 @@ def scrape_workday_job(page: Page, url: str) -> dict:
     description = ""
     tag = soup.select_one('[data-automation-id="jobPostingDescription"]')
     if tag:
-        description = tag.get_text(" ", strip=True)[:5000]
+        description = tag.get_text(" ", strip=True)
     else:
         description = _ashby_description(soup, jsonld)
 
@@ -964,7 +995,7 @@ def _rippling_from_next_data(soup: BeautifulSoup) -> dict:
     description = " ".join(
         BeautifulSoup(part, "html.parser").get_text(" ", strip=True)
         for part in parts if isinstance(part, str) and part
-    )[:5000]
+    )
 
     return {
         "title": str(post["name"]).strip(),
@@ -1095,7 +1126,7 @@ def segment_job(job: dict) -> dict:
         "location": job.get("location", ""),
         "remote": job.get("remote", ""),
         "salary": job.get("salary", ""),
-        "description": job.get("description", ""),
+        "description": job.get("description", "")[:DESCRIPTION_LIMIT],
     })
     payload = {
         "model": LLM_MODEL,
@@ -1151,6 +1182,28 @@ def get_sheet(sheet_id: str):
     except gspread.WorksheetNotFound:
         worksheet = spreadsheet.add_worksheet(title="Jobs", rows=1000, cols=len(SHEET_HEADERS))
     return worksheet
+
+
+def load_seen_jobs(spreadsheet, current_urls: set[str]):
+    """Return (Seen Jobs tab, keys of all jobs ever saved).
+
+    Jobs in the main tab that aren't recorded yet are added, so deleting a row
+    from Jobs later never brings that posting back.
+    """
+    try:
+        worksheet = spreadsheet.worksheet(SEEN_WORKSHEET)
+    except gspread.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(title=SEEN_WORKSHEET, rows=1000, cols=len(SEEN_HEADERS))
+        worksheet.append_row(SEEN_HEADERS)
+    seen = {job_key(row[0]) for row in worksheet.get_all_values()[1:] if row and row[0]}
+    # Hand-edited rows can hold non-links in the URL column; ignore those.
+    missing = {
+        job_key(u): u for u in current_urls
+        if is_valid_job_url(u) and job_key(u) not in seen
+    }
+    if missing:
+        worksheet.append_rows([[u] for u in missing.values()])
+    return worksheet, seen | set(missing)
 
 
 def append_row_with_retry(worksheet, row: list, attempts: int = 3) -> bool:
@@ -1252,7 +1305,7 @@ def main():
 
     # Collect new URLs across all (search term × ATS site) combos, deduped
     new_urls: list[str] = []
-    seen: set[str] = {job_key(u) for u in existing_urls}
+    seen_sheet, seen = load_seen_jobs(worksheet.spreadsheet, existing_urls)
     failed_searches = 0
     failed_boards = 0
 
@@ -1325,6 +1378,9 @@ def main():
                 print("--- END DEBUG ---\n")
             if not job:
                 continue
+            if not is_relevant(job, args.title or []):
+                print(f"    Skipped: not relevant ({job['title']})")
+                continue
             segments = segment_job(job)
             row = [
                 job.get("title", ""),
@@ -1335,12 +1391,13 @@ def main():
                 url,
                 today,
                 ats,
-                job.get("description", ""),
+                job.get("description", "")[:DESCRIPTION_LIMIT],
             ] + [segments.get(field, "") for field in SEGMENT_FIELDS]
             # Append immediately so a crash mid-run doesn't lose prior rows;
             # already-written rows are skipped by dedupe on the next run.
             if append_row_with_retry(worksheet, row):
                 appended += 1
+                append_row_with_retry(seen_sheet, [url])
                 print(f"    Added to sheet ({appended} so far).")
 
         browser.close()

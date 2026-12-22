@@ -6,11 +6,12 @@ Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings on Google 
 
 1. **Search** — for each (search term × ATS site) combination, queries Google through SerpApi with a `site:` filter (e.g. `site:jobs.ashbyhq.com "head of data"`).
    - It also reads the full job board of every company in the sheet's `Tracked Companies` tab (see [Tracked companies](#tracked-companies)).
-2. **Validate & dedupe** — filters results down to URLs that match each platform's individual-job-posting pattern, strips tracking parameters, then drops any job already present in the Google Sheet.
+2. **Validate & dedupe** — filters results down to URLs that match each platform's individual-job-posting pattern, strips tracking parameters, then drops any job already saved, including ones since deleted from the sheet.
 3. **Scrape** — for each new URL, extracts title, company, location, remote status, salary, and description:
    - **Ashby**, **Workday**, and **Rippling** postings are JavaScript apps, so these are rendered with Playwright (headless Chromium) before parsing.
    - **Greenhouse** and **Lever** postings are server-rendered, so these are fetched directly with `requests` + BeautifulSoup.
    - Non-US postings are filtered out based on location text (see [Known limitations](#known-limitations)).
+   - Jobs that don't look relevant are skipped (see [Relevance](#relevance)).
 4. **Segment** — if [Ollama](https://ollama.com) is running locally with the model pulled, each scraped posting is classified by Gemma (open-weight, run on your own machine — free, nothing sent to a third party) into fit columns: management vs IC, salary range (lower/upper), office days, commute from Oakland, tooling modernity, and specialties. Without Ollama these columns are left blank.
 5. **Write** — appends new rows to the `Jobs` worksheet in the target Google Sheet.
 
@@ -92,6 +93,17 @@ python3 job_scraper.py --mode smoke
 python3 job_scraper.py --mode full
 ```
 
+## Relevance
+
+A scraped job is kept if any of these is true:
+- its title contains a keyword: data, analytics, AI, ML, machine learning, BI, or business intelligence ("data center" and "data entry" don't count);
+- its title contains a phrase passed with `--title`;
+- its full description names at least two stack tools: dbt, Snowflake, Hex, Fivetran, BigQuery, Looker, Databricks, Airflow, Redshift, or Tableau.
+
+Edit `TITLE_KEYWORDS_RE`, `STACK_TOOLS`, and `MIN_STACK_TOOLS` in `job_scraper.py` to change this. Skipped jobs are listed in the run output.
+
+To dismiss a job for good, delete its row from `Jobs`. The `Seen Jobs` tab remembers every saved posting, so it won't be added again. To allow one back, delete it from both tabs.
+
 ## Tracked companies
 
 Google doesn't surface every posting. For companies you specifically care about, add a row to the `Tracked Companies` tab in the Google Sheet (created on the first run that needs it):
@@ -100,7 +112,7 @@ Google doesn't surface every posting. For companies you specifically care about,
 |---|---|
 | Example Co | `https://jobs.lever.co/example` |
 
-The link can be the company's Ashby, Greenhouse, or Lever board, or any posting on it. Every `full`, `incremental`, and `tracked` run reads the board's public feed and adds all open jobs that pass the location filter, whatever the title or posting date. This uses no SerpApi searches. Workday and Rippling boards can't be tracked yet. Neither can Greenhouse companies that redirect postings to their own website; the run says so when it finds one.
+The link can be the company's Ashby, Greenhouse, or Lever board, or any posting on it. Every `full`, `incremental`, and `tracked` run reads the board's public feed and adds all open jobs that pass the location and relevance checks, whatever the posting date. This uses no SerpApi searches. Workday and Rippling boards can't be tracked yet. Neither can Greenhouse companies that redirect postings to their own website; the run says so when it finds one.
 
 ## Output schema
 
