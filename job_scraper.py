@@ -553,15 +553,20 @@ def scrape_lever_job(url: str) -> dict:
         return {}
     salary = _extract_salary(soup, jsonld)
 
-    # Description
+    # Description — JSON-LD carries the full posting; Lever's current markup
+    # splits the body across [data-qa="job-description"] and closing sections,
+    # and no longer uses the .posting-description class.
     description = ""
-    for sel in [".posting-description", '[data-qa="posting-description"]', "[class*='posting-content']", "main"]:
-        tag = soup.select_one(sel)
-        if tag:
-            text = tag.get_text(" ", strip=True)
-            if len(text) > 200:
-                description = text[:5000]
-                break
+    if jsonld.get("description"):
+        description = BeautifulSoup(jsonld["description"], "html.parser").get_text(" ", strip=True)[:5000]
+    else:
+        for sel in ['[data-qa="job-description"]', ".posting-description", '[data-qa="posting-description"]', ".posting-page", "main"]:
+            tag = soup.select_one(sel)
+            if tag:
+                text = tag.get_text(" ", strip=True)
+                if len(text) > 200:
+                    description = text[:5000]
+                    break
 
     return {
         "title": title,
