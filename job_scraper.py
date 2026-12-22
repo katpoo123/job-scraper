@@ -257,18 +257,29 @@ def _extract_salary(soup: BeautifulSoup, jsonld: dict) -> str:
 # Ashby scraper (React app — requires Playwright)
 # ---------------------------------------------------------------------------
 
+def _skip(reason: str) -> dict:
+    """Log why a posting produced no row, and return the empty job."""
+    print(f"    Skipped: {reason}")
+    return {}
+
+
+# Ashby's dead-posting pages: "Job not found" for a closed posting, "Page not
+# found" when the company slug itself is gone. Both render with HTTP 200.
+_ASHBY_DEAD_RE = re.compile(r"\b(?:Job|Page) not found\b", re.IGNORECASE)
+
+
 def scrape_ashby_job(page: Page, url: str) -> dict:
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
     except PlaywrightTimeoutError:
         pass
-    except Exception:
-        return {}
+    except Exception as e:
+        return _skip(f"page failed to load ({e.__class__.__name__})")
 
     # Closed/missing postings redirect off the individual-job URL pattern —
     # either to the company's job list (no uuid) or off Ashby entirely.
     if not _UUID_RE.search(page.url):
-        return {}
+        return _skip("redirected away from the posting (closed)")
 
     JOB_SELECTORS = [
         '[class*="jobPosting"]',
@@ -293,15 +304,20 @@ def scrape_ashby_job(page: Page, url: str) -> dict:
 
     html = page.content()
     soup = BeautifulSoup(html, "html.parser")
-    if soup.find(string=re.compile(r"Job not found", re.IGNORECASE)):
-        return {}
+    if soup.find(string=_ASHBY_DEAD_RE):
+        return _skip("Ashby shows a not-found page (posting closed or removed)")
     jsonld = _extract_jsonld(soup)
 
     title = _ashby_title(soup, jsonld)
+    # Every live posting seen carries JobPosting JSON-LD; a page without it
+    # whose title is just Ashby's generic "Jobs" is an error page in a form
+    # the check above doesn't know yet.
+    if not jsonld and title.strip().lower() in ("", "jobs"):
+        return _skip("no posting data on the page (likely closed or removed)")
     company = _ashby_company(soup, url, jsonld)
     location_raw, remote = _ashby_location_remote(soup, jsonld)
     if not is_us_location(location_raw):
-        return {}
+        return _skip(f"non-US location ({location_raw})")
     salary = _extract_salary(soup, jsonld)
     description = _ashby_description(soup, jsonld)
 
@@ -826,7 +842,7 @@ def scrape_job(browser_page: Page, url: str) -> dict:
     # A posting with no extractable title is a dead/error page some check
     # above didn't recognize — never write it to the sheet.
     if job and not job.get("title"):
-        return {}
+        return _skip("no title found (dead or error page)")
     return job
 
 
