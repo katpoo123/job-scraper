@@ -7,28 +7,36 @@ import unittest
 for _var in ("BRAVE_API_KEY", "SERPAPI_API_KEY", "GOOGLE_SHEET_ID"):
     os.environ.setdefault(_var, "unused")
 
-from job_scraper import _join_locations, _jsonld_locations, is_us_location  # noqa: E402
+from job_scraper import (  # noqa: E402
+    _join_locations, _jsonld_locations, _labelled_remote, _remote_column, _with_jsonld, check_location,
+)
 
-KEEP = [
-    "", "Remote", "US - Remote", "Remote (US)", "USA", "U.S.", "North America", "Remote, AMER", "Hybrid", "N/A",
-    "San Francisco", "San Francisco, CA", "Austin TX", "Remote - CA", "CA-Remote", "Oakland, California",
-    "Santa Fe, New Mexico", "New Mexico", "Indianapolis, Indiana", "Indiana", "Boise", "Birmingham",
-    "Atlanta, Georgia", "Georgia", "Wilmington, DE", "Gary, IN", "Washington D.C.", "New England", "San Juan, Puerto Rico",
-    # US towns that share a foreign name
-    "Paris, TX", "Dublin, Ohio", "Dublin, CA", "Melbourne, FL", "Vancouver, WA", "Athens, GA", "Vienna, VA",
-    "Lebanon, NH", "Mexico, MO", "Ontario, CA", "New London, CT", "Moscow, ID", "Panama City, FL",
-    # More than one location
-    "London, UK; New York, NY", "Toronto, ON or Remote US", "San Francisco, London, Dublin", "US / Canada",
-    "San Francisco, CA, Toronto, ON", "Boise, ID, London, UK", "Berlin & Boston", "North America; Europe",
-    "Remote, ET", "Remote - PT", "Remote, NA", "Remote, Cali",
+IN_CALIFORNIA = [
+    "San Francisco", "San Francisco, CA", "Oakland", "Palo Alto", "Remote - SF Bay Area", "San Jose", "Fresno, CA",
+    "California", "California - San Francisco", "US, CA, Santa Clara", "USA - Sunnyvale, CA", "Ontario, CA", "Dublin, CA",
+    "Hybrid (San Francisco, California, US)", "SEA, SF", "Remote - CA", "Smalltown, CA",
+    "New York, NY; San Francisco, CA", "San Francisco, London, Dublin", "London, UK | Oakland, CA", "San Francisco, CA, Toronto, ON",
+    "San Francisco, CA; Toronto, Canada", "San Francisco, New York", "Seattle, San Francisco, New York, Chicago",
+    "SEA, SF, NY, Toronto", "South San Francisco, New York City", "Pasadena, CA",
 ]
-DROP = [
-    "Montreal, Quebec", "Seoul, South Korea", "Nairobi", "Vilnius", "Sydney, NSW",
-    "Montréal, Canada", "São Paulo", "Kraków, PL", "Zürich, CH", "Gdynia, PL", "Remote - Canada", "Remote (Netherlands)",
-    "Remote, EMEA", "korea", "Mexico", "Mexico City", "India", "Dublin/London", "Dublin or Germany (Berlin or Remote)",
+US_REMOTE = [
+    "Remote", "US - Remote", "Remote (US)", "Remote (United States)", "US-Remote", "Remote, AMER", "Remote - TX",
+    "Remote (New Mexico, US)", "Indiana - Remote", "Florida - Remote", "New York or Remote", "Chicago, Remote",
+    "Toronto, ON or Remote US", "New York, NY; Remote (US)",
+]
+UNKNOWN = ["", "Hybrid", "In-Office", "N/A", "United States", "North America", "Birmingham", "Remote/Hybrid", "US / Canada"]
+OTHER_US_ONSITE = [
+    "New York, NY", "Austin TX", "Santa Fe, New Mexico", "Indianapolis, Indiana", "Atlanta, Georgia", "Georgia", "Washington D.C.",
+    "Paris, TX", "Dublin, Ohio", "Vancouver, WA", "Pasadena, TX", "USA.VA.Reston; USA, CO, Boulder", "New York (Hybrid)",
+    "New York (Hybrid/Remote)", "New York, NY; London, UK", "New York, NY; Remote (Canada)", "Tysons",
+]
+OUTSIDE_US = [
+    "Montreal, Quebec", "Seoul, South Korea", "Nairobi", "Vilnius", "Sydney, NSW", "Montréal, Canada", "São Paulo",
+    "Gdynia, PL", "Zürich, CH", "Remote - Canada", "Remote (Netherlands)", "Europe (remote)", "United Kingdom - Remote",
+    "Remote, LATAM", "Remote, EMEA", "Dublin or Germany (Berlin or Remote)", "Mexico City", "San Jose, Costa Rica",
     # Country and province codes that look like US states
-    "Toronto, CA", "Montreal, Quebec, CA", "Hybrid (Toronto, ON, CA)", "Kanata, Ontario, CA", "Ontario, CAN",
-    "Bangalore, IN", "IN - Bangalore", "DE - Berlin", "CA-Toronto", "IL - Tel Aviv", "Berlin, DE", "Bogota, CO",
+    "Toronto, CA", "Montreal, Quebec, CA", "Hybrid (Toronto, ON, CA)", "Kanata, Ontario, CA", "Ontario, CAN", "CA - Toronto",
+    "CA - Remote; CA - Toronto", "Bangalore, IN", "IN - Bangalore", "DE - Berlin", "IL - Tel Aviv", "Bogota, CO",
     "Perth, WA", "Perth, WA, Australia", "Chennai, TN, India", "Milan, MI, Italy", "Tbilisi, Georgia",
 ]
 
@@ -38,38 +46,60 @@ def _place(city=None, region=None, country=None):
 
 
 class LocationTests(unittest.TestCase):
-    def test_kept(self):
-        for loc in KEEP:
+    def check(self, cases, keep, reason, remote=False):
+        for loc in cases:
             with self.subTest(loc):
-                self.assertTrue(is_us_location(loc))
+                got = check_location([loc], remote)
+                self.assertEqual(got[0], keep, got)
+                self.assertTrue(got[1].startswith(reason), got)
+
+    def test_kept(self):
+        self.check(IN_CALIFORNIA, True, "in California")
+        self.check(US_REMOTE, True, "remote")
+        self.check(UNKNOWN, True, "unknown")
 
     def test_dropped(self):
-        for loc in DROP:
-            with self.subTest(loc):
-                self.assertFalse(is_us_location(loc))
+        self.check(OTHER_US_ONSITE, False, "not remote")
+        self.check(OUTSIDE_US, False, "outside the US")
 
-    def check_jsonld(self, expected, **jsonld):
-        text = _join_locations(_jsonld_locations(jsonld))
-        self.assertEqual(is_us_location(text), expected, text)
-        return text
+    def test_posting_labelled_remote(self):
+        self.check(["New York, NY", "Atlanta, Georgia", "New York, NY; London, UK"], True, "remote in the US", remote=True)
+        self.check(["", "United States"], True, "remote", remote=True)
+        self.check(["United Kingdom", "Japan", "Toronto, ON"], False, "outside the US", remote=True)
 
-    def test_jsonld_country_beats_ambiguous_text(self):
-        self.check_jsonld(False, jobLocation=_place("Smalltown", None, "IN"))
-        self.check_jsonld(False, jobLocation=_place("Smalltown", None, {"@type": "Country", "name": "CA"}))
-        self.check_jsonld(True, jobLocation=_place("London", None, "US"))
+    def test_remote_label(self):
+        for label in ("Hybrid", "On-site", "OnSite", "Office - Flexible", "Office Tech-Flexible", "Flex", "Hybrid Remote"):
+            self.assertIs(_labelled_remote(label, "Data Lead (Remote)"), False, label)
+        for label in ("Remote", "Remote Home-Based", "Fully Remote"):
+            self.assertIs(_labelled_remote(label, "Data Lead"), True, label)
+        for title in ("Data Lead (Remote)", "Data Lead - Remote", "Data Lead, Remote US"):
+            self.assertIs(_labelled_remote("", title), True, title)
+        for title in ("Data Lead", "Remote Sensing Lead"):
+            self.assertIsNone(_labelled_remote("", title), title)
 
-    def test_jsonld_reads_every_location(self):
-        text = self.check_jsonld(True, jobLocation=[_place("London", None, "GB"), _place("New York", "NY", "US")])
-        self.assertEqual(text, "New York, NY, US; London, United Kingdom")
+    def test_remote_column(self):
+        self.assertEqual(_remote_column(None, ["Remote - TX"]), "Yes")
+        self.assertEqual(_remote_column(None, ["New York (Hybrid)"]), "No")
+        self.assertEqual(_remote_column(False, ["New York"]), "No")
 
-    def test_jsonld_remote_eligibility(self):
-        office = _place("London", None, "United Kingdom")
-        us, pl = {"name": "United States"}, {"name": "Poland"}
-        self.check_jsonld(True, jobLocation=office, applicantLocationRequirements=[pl, us])
-        self.check_jsonld(False, jobLocation=office, applicantLocationRequirements=[pl])
+    def test_jsonld(self):
+        def check(expected, *places):
+            got = check_location(_jsonld_locations({"jobLocation": list(places)}), False)
+            self.assertEqual(got[0], expected, got)
 
-    def test_us_location_survives_truncation(self):
-        self.assertTrue(is_us_location(_join_locations([f"Town {i}, Germany" for i in range(30)] + ["Reno, NV"])))
+        check(False, _place("Smalltown", None, "IN"))
+        check(False, _place("Smalltown", None, {"@type": "Country", "name": "CA"}))
+        check(False, _place("Albany", "NY", "US"))
+        check(True, _place("London", None, "GB"), _place("San Francisco", "CA", "US"))
+
+    def test_jsonld_settles_unclear_listing(self):
+        canada, us = {"jobLocation": _place(country="Canada")}, {"jobLocation": _place(country="United States")}
+        self.assertFalse(check_location(_with_jsonld(["CA - Remote"], canada), True)[0])
+        self.assertTrue(check_location(_with_jsonld(["CA - Remote"], us), True)[0])
+        self.assertFalse(check_location(_with_jsonld(["HQ"], canada), False)[0])
+
+    def test_sheet_text_lists_california_first(self):
+        self.assertEqual(_join_locations(["London", "New York", "Oakland", "London"]), "Oakland; New York; London")
 
 
 if __name__ == "__main__":

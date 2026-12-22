@@ -365,17 +365,31 @@ _FOREIGN_CODES.update({
 # Foreign state/province codes that collide with a US state ("Perth, WA").
 _FOREIGN_SUBDIVISIONS = {"AU": {"WA"}, "IN": {"TN"}, "BR": {"SC", "PA", "MA"}}
 
-# Only needed where a US city is listed next to foreign places without its
-# state ("San Francisco, London"); an unknown place on its own is kept anyway.
-_US_CITIES = (
-    "san francisco, sf, bay area, silicon valley, los angeles, san diego, oakland, "
-    "berkeley, palo alto, menlo park, mountain view, sunnyvale, santa clara, redwood city, "
-    "san mateo, sacramento, irvine, santa monica, seattle, bellevue, redmond, portland, denver, "
-    "boulder, salt lake city, phoenix, scottsdale, las vegas, austin, dallas, houston, "
-    "san antonio, chicago, minneapolis, detroit, ann arbor, columbus, cincinnati, cleveland, "
-    "pittsburgh, philadelphia, boston, brooklyn, manhattan, nyc, jersey city, baltimore, "
-    "arlington, raleigh, durham, charlotte, atlanta, nashville, miami, tampa, orlando, "
-    "st. louis, kansas city, milwaukee, madison, indianapolis"
+# Cities recognized without their state. Names shared with a well-known place
+# elsewhere (Richmond, Concord, ...) are left out: they are read from the state
+# when it is given, and count as unknown otherwise.
+_CALIFORNIA_CITIES = (
+    "san francisco, san fransisco, san francsico, sf, ssf, bay area, silicon valley, east bay, oakland, berkeley, emeryville, alameda, "
+    "san leandro, hayward, fremont, walnut creek, pleasanton, san ramon, livermore, "
+    "south san francisco, daly city, san bruno, burlingame, millbrae, san mateo, foster city, "
+    "redwood city, redwood shores, san carlos, menlo park, palo alto, mountain view, los altos, "
+    "sunnyvale, santa clara, cupertino, san jose, milpitas, los gatos, san rafael, sausalito, "
+    "mill valley, novato, petaluma, santa rosa, napa, santa cruz, sacramento, fresno, "
+    "los angeles, santa monica, culver city, el segundo, playa vista, venice beach, burbank, "
+    "pasadena, long beach, torrance, irvine, costa mesa, newport beach, anaheim, santa ana, "
+    "santa barbara, san diego, la jolla, carlsbad"
+)
+# Of those, the ones where a following state wins ("Pasadena, TX"). For the
+# rest it is another location in a list ("San Francisco, New York").
+_SHARED_CITY_NAMES = {"pasadena", "carlsbad", "fremont", "burbank", "hayward", "long beach", "santa rosa"}
+_OTHER_US_PLACES = (
+    "seattle, bellevue, redmond, kirkland, portland, denver, boulder, salt lake city, lehi, phoenix, "
+    "scottsdale, tempe, las vegas, reno, boise, austin, dallas, plano, houston, san antonio, chicago, "
+    "minneapolis, detroit, ann arbor, columbus, cincinnati, cleveland, pittsburgh, philadelphia, "
+    "boston, brooklyn, manhattan, nyc, jersey city, hoboken, baltimore, arlington, mclean, tysons, "
+    "reston, raleigh, durham, charlotte, atlanta, nashville, miami, tampa, orlando, st. louis, "
+    "kansas city, milwaukee, madison, indianapolis, "
+    "northeast, southeast, midwest, east coast, mid-atlantic, new england"
 )
 
 
@@ -400,9 +414,10 @@ def _any_of(names) -> str:
 # only, so "New Mexico" and "Indiana" never read as Mexico and India.
 _PLACE_RE = re.compile(
     r"(?<!\w)(?:"
-    r"(?P<us>(?i:united states|u\.s\.a\.?|u\.s\.?|usa|us|puerto rico|north america|americas|amer))"
-    rf"|(?P<state>(?i:{_any_of(US_STATES)}|new england))"
-    rf"|(?P<us_city>(?i:{_any_of(_split_names(_US_CITIES))}))"
+    r"(?P<us>(?i:united states of america|united states|u\.s\.a\.?|u\.s\.?|usa|us|puerto rico|north america|americas|amer))"
+    rf"|(?P<state>(?i:{_any_of(US_STATES)}))"
+    rf"|(?P<ca_city>(?i:{_any_of(_split_names(_CALIFORNIA_CITIES))}))"
+    rf"|(?P<us_city>(?i:{_any_of(_split_names(_OTHER_US_PLACES))}))"
     rf"|(?P<place>(?i:{_any_of(list(_FOREIGN_COUNTRIES) + list(_FOREIGN_CITIES))}))"
     rf"|(?P<abbr>{_any_of(STATE_ABBREVS)})"
     rf"|(?P<code>(?:(?<=^)|(?<=[,(\-–—]\s)|(?<=[,(\-–—]))(?:{_any_of(_FOREIGN_CODES)})(?=\s*(?:$|[,)\-–—])))"
@@ -431,69 +446,169 @@ def _country_name(value) -> str:
     return value
 
 
-def _segment_is_us(segment: str) -> Optional[bool]:
-    """True/False for one location, or None if it names no known place."""
-    hits = []  # (kind, ISO country code for foreign places, matched text, start)
+# What a location names, from _region()
+CALIFORNIA, OTHER_US, US_WIDE, FOREIGN = "California", "other US", "US-wide", "foreign"
+
+_REMOTE_RE = re.compile(r"\b(?:remote|work from home|wfh|home[ -]based|telecommute)\b", re.IGNORECASE)
+_HYBRID_REMOTE_RE = re.compile(r"\bhybrid\W+(?:or\s+)?remote\b|\bremote\W+(?:or\s+)?hybrid\b", re.IGNORECASE)
+
+
+def _place_hits(segment: str) -> list[tuple]:
+    """Known places in the text: (kind, foreign ISO code, text, start, end)."""
+    hits = []
     for m in _PLACE_RE.finditer(segment):
-        kind, text = m.lastgroup, m.group(0)
-        code = None
+        kind, text, code = m.lastgroup, m.group(0), None
         if kind == "place":
             name = text.lower()
             kind = "country" if name in _FOREIGN_COUNTRIES else "city"
             code = _FOREIGN_COUNTRIES[name] if kind == "country" else _FOREIGN_CITIES[name]
         elif kind == "code":
             code = _FOREIGN_CODES[text]
-        hits.append((kind, code, text, m.start()))
-
-    if any(kind in ("us", "us_city") for kind, _, _, _ in hits):
-        return True
-
-    for i, (kind, _, text, start) in enumerate(hits):
-        if kind not in ("state", "abbr"):
-            continue
-        before = hits[i - 1] if i else None
-        after = hits[i + 1] if i + 1 < len(hits) else None
-        # A state abbreviation can also be a country code; so can "Georgia".
-        as_country = text if kind == "abbr" else {"georgia": "GE"}.get(text.lower())
-        if before and before[1]:
-            if before[2].lower() == "ontario" and not segment[:before[3]].rstrip().endswith(","):
-                return True  # "Ontario, CA" is a Californian city
-            if before[1] == as_country:
-                continue  # "Bangalore, IN"
-            if text in _FOREIGN_SUBDIVISIONS.get(before[1], ()):
-                continue  # "Perth, WA"
-        if kind == "abbr" and after:
-            if after[0] == "country":
-                continue  # "Milan, MI, Italy"
-            if after[1] == as_country and not segment[:start].strip(" ("):
-                continue  # "IN - Bangalore"
-        return True  # includes "Paris, TX" and "Dublin, Ohio"
-
-    return False if hits else None
+        hits.append((kind, code, text, m.start(), m.end()))
+    return hits
 
 
-def is_us_location(location: str) -> bool:
-    """Best-effort check that a job's location is US-based (or unspecified).
+def _is_us_state(segment: str, hits: list[tuple], i: int) -> bool:
+    """Whether a state name or abbreviation really means the US state.
 
-    True if any listed location is in the US, or if none is recognized as
-    foreign ("Remote", an empty string, a small town with no country).
+    An abbreviation can also be a country code ("Toronto, CA"), a foreign
+    province ("Perth, WA"), or, like "Georgia", a country's name.
     """
-    if not location:
-        return True  # unknown — don't drop for lack of data
-    # Strip accents: "São Paulo" -> "Sao Paulo", "Kraków" -> "Krakow"
-    text = unicodedata.normalize("NFKD", location.translate(str.maketrans("øØłŁ", "oOlL")))
-    text = "".join(c for c in text if not unicodedata.combining(c))
-    verdicts = [_segment_is_us(part) for part in _LOCATION_SEPARATOR_RE.split(text)]
-    return True in verdicts or False not in verdicts
+    kind, _, text, start, _ = hits[i]
+    before = hits[i - 1] if i else None
+    after = hits[i + 1] if i + 1 < len(hits) else None
+    if before and before[0] in ("us", "ca_city", "us_city"):
+        return True  # "San Francisco, CA, Canada" lists two places
+    as_country = text if kind == "abbr" else {"georgia": "GE"}.get(text.lower())
+    if before and before[1]:
+        if before[2].lower() == "ontario" and not segment[:before[3]].rstrip().endswith(","):
+            return True  # "Ontario, CA" is a Californian city
+        if before[1] == as_country:
+            return False  # "Bangalore, IN"
+        if text in _FOREIGN_SUBDIVISIONS.get(before[1], ()):
+            return False  # "Perth, WA"
+    if kind == "abbr" and after:
+        if after[0] == "country":
+            return False  # "Milan, MI, Italy"
+        if after[1] == as_country and not segment[:start].strip(" ("):
+            return False  # "IN - Bangalore"
+    return True
+
+
+def _region(segment: str) -> Optional[str]:
+    """Region one location is in, or None if it names no known place.
+
+    California wins if several are named ("New York, San Francisco, London").
+    """
+    hits = _place_hits(segment)
+    found = set()
+    for i, (kind, code, text, _, end) in enumerate(hits):
+        after = hits[i + 1] if i + 1 < len(hits) else None
+        # Is the next place just a comma away, and so perhaps this one's state?
+        adjoining = after if after and not segment[end:after[3]].strip(" ,.-–—(") else None
+        state_follows = adjoining and adjoining[0] in ("state", "abbr") and _is_us_state(segment, hits, i + 1)
+        if kind == "us":
+            found.add(US_WIDE)
+        elif kind == "us_city":
+            found.add(OTHER_US)
+        elif kind == "ca_city":
+            if state_follows and text.lower() in _SHARED_CITY_NAMES:
+                continue  # "Pasadena, TX": the state decides
+            if text.lower() == "san jose" and adjoining and adjoining[0] == "country":
+                continue  # "San Jose, Costa Rica"
+            found.add(CALIFORNIA)
+        elif kind in ("state", "abbr"):
+            if _is_us_state(segment, hits, i):
+                found.add(CALIFORNIA if text.lower() in ("ca", "california") else OTHER_US)
+            else:
+                found.add(FOREIGN)
+        elif not state_follows:  # "Paris, TX" and "Dublin, Ohio" are not foreign
+            found.add(FOREIGN)
+    return next((r for r in (CALIFORNIA, OTHER_US, US_WIDE, FOREIGN) if r in found), None)
+
+
+def _segments(locations: list[str]) -> list[str]:
+    """Split location strings into single places, without accents."""
+    text = "; ".join(locations).translate(str.maketrans("øØłŁ", "oOlL"))
+    # "São Paulo" -> "Sao Paulo", "Kraków" -> "Krakow"
+    text = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    text = _HYBRID_REMOTE_RE.sub("hybrid", text)  # before "/" splits it
+    return [part.strip() for part in _LOCATION_SEPARATOR_RE.split(text) if part.strip()]
+
+
+def check_location(locations: list[str], remote: bool) -> tuple[bool, str]:
+    """Decide whether a job is in California or remote within the US.
+
+    `remote` means the posting as a whole is labelled remote. Locations that
+    say so themselves ("Remote (US)") are recognized without it.
+    Returns (keep, reason). A job whose location can't be determined is kept.
+    """
+    where = "; ".join(loc for loc in locations if loc)[:200] or "none given"
+    segments = _segments(locations)
+    regions = [_region(part) for part in segments]
+    remote_regions = [region for part, region in zip(segments, regions) if remote or _REMOTE_RE.search(part)]
+    in_us = [r for r in regions if r in (CALIFORNIA, OTHER_US, US_WIDE)]
+
+    # A bare "CA" is Canada if the posting's other locations are Canadian.
+    canadian = any(code == "CA" for part in segments for _, code, _, _, _ in _place_hits(part))
+    if any(
+        region == CALIFORNIA and not (canadian and [h[2] for h in _place_hits(part)] == ["CA"])
+        for part, region in zip(segments, regions)
+    ):
+        return True, f"in California ({where})"
+    if canadian and CALIFORNIA in regions and not [r for r in in_us if r != CALIFORNIA]:
+        return False, f"outside the US ({where})"
+
+    if any(r in (OTHER_US, US_WIDE) for r in remote_regions):
+        return True, f"remote in the US ({where})"
+    if (remote or None in remote_regions) and (in_us or FOREIGN not in regions):
+        return True, f"remote ({where})"
+    if US_WIDE in regions:
+        return True, f"unknown location, somewhere in the US ({where})"
+    if OTHER_US in regions:
+        return False, f"not remote and not in California ({where})"
+    if FOREIGN in regions:
+        return False, f"outside the US ({where})"
+    return True, f"unknown location ({where})"
+
+
+def _passes_location(locations: list[str], labelled_remote: Optional[bool]) -> bool:
+    """Apply check_location, logging skips and jobs kept for lack of data."""
+    keep, reason = check_location(locations, bool(labelled_remote))
+    if not keep:
+        print(f"    Skipped: {reason}")
+    elif reason.startswith("unknown"):
+        print(f"    Kept, check by hand: {reason}")
+    return keep
+
+
+def _labelled_remote(label: str, title: str) -> Optional[bool]:
+    """Whether the posting as a whole is marked remote; None if not stated.
+
+    `label` is the site's own workplace type ("Remote", "Hybrid", "On-site",
+    "Office - Flexible", ...) and settles it when present. JSON-LD's
+    TELECOMMUTE is not used: Ashby and Workday also set it on hybrid jobs.
+    """
+    if label:
+        return bool(_REMOTE_RE.search(label)) and not re.search(r"\bhybrid\b", label, re.IGNORECASE)
+    # "Data Lead (Remote)" or "Data Lead - Remote", but not "Remote Sensing Lead"
+    if re.search(r"\([^)]*\bremote\b[^)]*\)|[-–—,|]\s*remote\b|\bremote\s*$", title, re.IGNORECASE):
+        return not re.search(r"\bhybrid\b", title, re.IGNORECASE)
+    return None
+
+
+def _remote_column(labelled_remote: Optional[bool], locations: list[str]) -> str:
+    """"Yes"/"No" for the sheet: the posting's label, else its location text."""
+    if labelled_remote is None:
+        labelled_remote = any(_REMOTE_RE.search(part) for part in _segments(locations))
+    return "Yes" if labelled_remote else "No"
 
 
 def _join_locations(locations: list[str]) -> str:
-    """Join a posting's locations for the sheet, dropping repeats.
-
-    US ones go first so the 200-character cap can't hide them from the filter.
-    """
+    """Join a posting's locations for the sheet, best ones first, no repeats."""
+    order = {CALIFORNIA: 0, OTHER_US: 1, US_WIDE: 1, None: 1, FOREIGN: 2}
     unique = [loc for loc in dict.fromkeys(locations) if loc]
-    return "; ".join(sorted(unique, key=lambda loc: not is_us_location(loc)))[:200]
+    return "; ".join(sorted(unique, key=lambda loc: min([order[_region(p)] for p in _segments([loc])] or [1])))[:200]
 
 
 def _jsonld_locations(jsonld: dict) -> list[str]:
@@ -509,17 +624,22 @@ def _jsonld_locations(jsonld: dict) -> list[str]:
             locations.append(", ".join(p for p in parts if p and isinstance(p, str)))
         elif isinstance(addr, str):
             locations.append(addr)
-    locations = [loc for loc in locations if loc]
+    if not any(locations):
+        # Where applicants may live
+        locations = [_country_name(req) for req in as_list(jsonld.get("applicantLocationRequirements"))]
+    return [loc for loc in locations if loc]
 
-    # Where remote applicants may live. Ashby gives a remote job's main office
-    # in jobLocation and the other eligible countries only here.
-    eligible = [_country_name(req) for req in as_list(jsonld.get("applicantLocationRequirements"))]
-    eligible = [loc for loc in eligible if loc]
-    if not locations:
-        return eligible
-    if not is_us_location("; ".join(locations)):
-        locations += [loc for loc in eligible if is_us_location(loc)]
-    return locations
+
+def _with_jsonld(listed: list[str], jsonld: dict) -> list[str]:
+    """Locations as the page lists them, plus the JSON-LD ones if needed.
+
+    The page's own list is more complete. JSON-LD helps when it names no known
+    place ("HQ"), or says just "CA", which may be California or Canada.
+    """
+    hits = [_place_hits(part) for part in _segments(listed)]
+    if not any(hits) or any([h[2] for h in part] == ["CA"] for part in hits):
+        return listed + _jsonld_locations(jsonld)
+    return listed
 
 
 def _salary_from_text(text: str) -> str:
@@ -617,17 +737,22 @@ def scrape_ashby_job(page: Page, url: str) -> dict:
     if not jsonld and title.strip().lower() in ("", "jobs"):
         return _skip("no posting data on the page (likely closed or removed)")
     company = _ashby_company(soup, url, jsonld)
-    location_raw, remote = _ashby_location_remote(soup, jsonld)
-    if not is_us_location(location_raw):
-        return _skip(f"non-US location ({location_raw})")
+    # JSON-LD leaves out a hybrid or remote job's secondary locations
+    posting = _ashby_posting(soup)
+    listed = [posting.get("locationName")] + (posting.get("secondaryLocationNames") or [])
+    listed = [loc for loc in listed if loc and isinstance(loc, str)]
+    locations = _with_jsonld(listed, jsonld) if listed else _page_locations(soup, jsonld)
+    labelled_remote = _labelled_remote(posting.get("workplaceType") or "", title)
+    if not _passes_location(locations, labelled_remote):
+        return {}
     salary = _extract_salary(soup, jsonld)
     description = _ashby_description(soup, jsonld)
 
     return {
         "title": title,
         "company": company,
-        "location": location_raw,
-        "remote": remote,
+        "location": _join_locations(locations),
+        "remote": _remote_column(labelled_remote, locations),
         "salary": salary,
         "description": description,
     }
@@ -664,8 +789,12 @@ def _ashby_company(soup: BeautifulSoup, url: str, jsonld: dict) -> str:
     return ""
 
 
-def _ashby_location_remote(soup: BeautifulSoup, jsonld: dict) -> tuple[str, str]:
-    location_text = _join_locations(_jsonld_locations(jsonld))
+def _page_locations(soup: BeautifulSoup, jsonld: dict) -> list[str]:
+    """Locations from JSON-LD, else from whatever the page labels as one."""
+    locations = _jsonld_locations(jsonld)
+    if locations:
+        return locations
+    location_text = ""
 
     if not location_text:
         og_desc = soup.find("meta", property="og:description")
@@ -682,17 +811,28 @@ def _ashby_location_remote(soup: BeautifulSoup, jsonld: dict) -> tuple[str, str]
                 break
 
     if not location_text:
-        body_text = soup.get_text(" ", strip=True)
-        for pattern in [r"Location[:\s]+([^\n•|·]{3,80})", r"(Remote[\w\s,\-]{0,60})"]:
-            m = re.search(pattern, body_text, re.IGNORECASE)
-            if m:
-                location_text = m.group(1).strip()
-                break
+        # The colon matters: without it this matched prose about pay ranges
+        m = re.search(r"\bLocation:\s*([^\n•|·]{3,80})", soup.get_text(" ", strip=True), re.IGNORECASE)
+        if m:
+            location_text = m.group(1).strip()
 
-    is_remote_type = jsonld.get("jobLocationType", "") == "TELECOMMUTE"
-    remote_in_text = bool(re.search(r"\bremote\b", location_text, re.IGNORECASE))
-    remote = "Yes" if (is_remote_type or remote_in_text) else "No"
-    return location_text[:200], remote
+    return [location_text[:200]] if location_text else []
+
+
+def _ashby_posting(soup: BeautifulSoup) -> dict:
+    """The posting from Ashby's embedded window.__appData blob, or {}."""
+    for tag in soup.find_all("script"):
+        text = tag.string or ""
+        start = text.find("window.__appData")
+        if start < 0:
+            continue
+        try:
+            data, _ = json.JSONDecoder().raw_decode(text[text.index("{", start):])
+        except ValueError:
+            return {}
+        posting = data.get("posting")
+        return posting if isinstance(posting, dict) else {}
+    return {}
 
 
 def _ashby_description(soup: BeautifulSoup, jsonld: dict) -> str:
@@ -757,20 +897,25 @@ def scrape_greenhouse_job(url: str) -> dict:
         if m:
             company = m.group(1).replace("-", " ").replace("_", " ").title()
 
-    # Location
-    location_raw = ""
-    if jsonld.get("jobLocation"):
-        location_raw, remote = _ashby_location_remote(soup, jsonld)
-    else:
+    # Location. Greenhouse has no workplace label; the location or title says.
+    locations = _jsonld_locations(jsonld)
+    if not locations:
         for sel in [".location", "p.location", ".job__location", "[class*='location']"]:
             tag = soup.select_one(sel)
             if tag:
-                location_raw = tag.get_text(strip=True)
+                locations = [tag.get_text(strip=True)]
                 break
-        remote = "Yes" if re.search(r"\bremote\b", location_raw, re.IGNORECASE) else "No"
+    labelled_remote = _labelled_remote("", title)
+    if not any(_region(part) for part in _segments(locations)):
+        # Some boards put only "Hybrid" there and the city in the description
+        label = soup.find(string=re.compile(r"\bAvailable Locations?:", re.IGNORECASE))
+        block = label.find_parent(["p", "li", "div"]) if label else None
+        if block:
+            text = re.sub(r"^.*?Available Locations?:", "", block.get_text(" ", strip=True), flags=re.IGNORECASE)
+            locations.append(text.strip()[:200])
 
-    if not is_us_location(location_raw):
-        return _skip(f"non-US location ({location_raw})")
+    if not _passes_location(locations, labelled_remote):
+        return {}
     salary = _extract_salary(soup, jsonld)
 
     # Description
@@ -789,8 +934,8 @@ def scrape_greenhouse_job(url: str) -> dict:
     return {
         "title": title,
         "company": company,
-        "location": location_raw,
-        "remote": remote,
+        "location": _join_locations(locations),
+        "remote": _remote_column(labelled_remote, locations),
         "salary": salary,
         "description": description,
     }
@@ -837,19 +982,18 @@ def scrape_lever_job(url: str) -> dict:
             company = m.group(1).replace("-", " ").replace("_", " ").title()
 
     # Location
-    location_raw = ""
-    if jsonld.get("jobLocation"):
-        location_raw, remote = _ashby_location_remote(soup, jsonld)
-    else:
+    locations = _jsonld_locations(jsonld)
+    if not locations:
         for sel in ['.posting-categories .location', '[data-qa="posting-location"]', "[class*='location']"]:
             tag = soup.select_one(sel)
             if tag:
-                location_raw = tag.get_text(strip=True)
+                locations = [tag.get_text(strip=True)]
                 break
-        remote = "Yes" if re.search(r"\bremote\b", location_raw, re.IGNORECASE) else "No"
+    label = soup.select_one(".posting-categories .workplaceTypes")
+    labelled_remote = _labelled_remote(label.get_text(strip=True) if label else "", title)
 
-    if not is_us_location(location_raw):
-        return _skip(f"non-US location ({location_raw})")
+    if not _passes_location(locations, labelled_remote):
+        return {}
     salary = _extract_salary(soup, jsonld)
 
     # Description — JSON-LD carries the full posting; Lever's current markup
@@ -870,8 +1014,8 @@ def scrape_lever_job(url: str) -> dict:
     return {
         "title": title,
         "company": company,
-        "location": location_raw,
-        "remote": remote,
+        "location": _join_locations(locations),
+        "remote": _remote_column(labelled_remote, locations),
         "salary": salary,
         "description": description,
     }
@@ -939,19 +1083,17 @@ def scrape_workday_job(page: Page, url: str) -> dict:
         if m:
             company = m.group(1).replace("-", " ").replace("_", " ").title()
 
-    # Location
-    location_raw, remote = _ashby_location_remote(soup, jsonld)
-    # JSON-LD names only the primary location; the page lists all of them.
-    if not location_raw or not is_us_location(location_raw):
-        tag = soup.select_one('[data-automation-id="locations"]')
-        if tag:
-            listed = [dd.get_text(" ", strip=True) for dd in tag.find_all("dd")] or [tag.get_text(" ", strip=True)]
-            location_raw = _join_locations([location_raw] + listed)
-            if re.search(r"\bremote\b", location_raw, re.IGNORECASE):
-                remote = "Yes"
+    # Location. JSON-LD names only the primary site; the page lists them all.
+    def field(name: str) -> list[str]:
+        tag = soup.select_one(f'[data-automation-id="{name}"]')
+        return [dd.get_text(" ", strip=True) for dd in tag.find_all("dd")] if tag else []
 
-    if not is_us_location(location_raw):
-        return _skip(f"non-US location ({location_raw})")
+    listed = field("locations")
+    locations = _with_jsonld(listed, jsonld) if listed else _page_locations(soup, jsonld)
+    labelled_remote = _labelled_remote(" ".join(field("remoteType")), title)
+
+    if not _passes_location(locations, labelled_remote):
+        return {}
     salary = _extract_salary(soup, jsonld)
 
     # Description
@@ -965,8 +1107,8 @@ def scrape_workday_job(page: Page, url: str) -> dict:
     return {
         "title": title,
         "company": company,
-        "location": location_raw,
-        "remote": remote,
+        "location": _join_locations(locations),
+        "remote": _remote_column(labelled_remote, locations),
         "salary": salary,
         "description": description,
     }
@@ -1007,8 +1149,8 @@ def scrape_rippling_job(page: Page, url: str) -> dict:
 
     job = _rippling_from_next_data(soup)
     if job:
-        if not is_us_location(job["location"]):
-            return _skip(f"non-US location ({job['location']})")
+        if not _passes_location(job.pop("locations"), _labelled_remote("", job["title"])):
+            return {}
         return job
 
     jsonld = _extract_jsonld(soup)
@@ -1029,17 +1171,18 @@ def scrape_rippling_job(page: Page, url: str) -> dict:
             if m:
                 company = m.group(1).replace("-", " ").replace("_", " ").title()
 
-    location_raw, remote = _ashby_location_remote(soup, jsonld)
-    if not is_us_location(location_raw):
-        return _skip(f"non-US location ({location_raw})")
+    locations = _page_locations(soup, jsonld)
+    labelled_remote = _labelled_remote("", title)
+    if not _passes_location(locations, labelled_remote):
+        return {}
     salary = _extract_salary(soup, jsonld)
     description = _ashby_description(soup, jsonld)
 
     return {
         "title": title,
         "company": company,
-        "location": location_raw,
-        "remote": remote,
+        "location": _join_locations(locations),
+        "remote": _remote_column(labelled_remote, locations),
         "salary": salary,
         "description": description,
     }
@@ -1068,13 +1211,11 @@ def _rippling_from_next_data(soup: BeautifulSoup) -> dict:
         return {}
 
     locations = [loc for loc in (post.get("workLocations") or []) if isinstance(loc, str)]
-    location = _join_locations(locations)
 
     pay_ranges = [p for p in (post.get("payRangeDetails") or []) if isinstance(p, dict)]
-    remote = "Yes" if (
-        re.search(r"\bremote\b", location, re.IGNORECASE)
-        or any(p.get("isRemote") for p in pay_ranges)
-    ) else "No"
+    # No overall label. Locations read "Remote (...)" or "Hybrid (...)", and a
+    # pay range marked remote covers that range only, not the whole job.
+    labelled_remote = _labelled_remote("", str(post["name"]))
 
     salary = ""
     for p in pay_ranges:
@@ -1101,8 +1242,9 @@ def _rippling_from_next_data(soup: BeautifulSoup) -> dict:
     return {
         "title": str(post["name"]).strip(),
         "company": str(post.get("companyName") or "").strip(),
-        "location": location,
-        "remote": remote,
+        "location": _join_locations(locations),
+        "locations": locations,  # untruncated, for the location check
+        "remote": _remote_column(labelled_remote, locations),
         "salary": salary,
         "description": description,
     }
