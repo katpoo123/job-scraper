@@ -1,13 +1,13 @@
 # job-scraper
 
-Searches Ashby, Greenhouse, and Lever job postings via the Brave Search API, scrapes each posting for details, and appends new results to a Google Sheet.
+Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings via the Brave Search API, scrapes each posting for details, and appends new results to a Google Sheet.
 
 ## How it works
 
 1. **Search** — for each (search term × ATS site) combination, queries Brave Search with a `site:` filter (e.g. `site:jobs.ashbyhq.com "head of data"`), paging through results.
 2. **Validate & dedupe** — filters results down to URLs that match each platform's individual-job-posting pattern, then drops any URL already present in the Google Sheet.
 3. **Scrape** — for each new URL, extracts title, company, location, remote status, salary, and description:
-   - **Ashby** postings are a React app, so these are rendered with Playwright (headless Chromium) before parsing.
+   - **Ashby**, **Workday**, and **Rippling** postings are JavaScript apps, so these are rendered with Playwright (headless Chromium) before parsing.
    - **Greenhouse** and **Lever** postings are server-rendered, so these are fetched directly with `requests` + BeautifulSoup.
    - Non-US postings are filtered out based on location text (see [Known limitations](#known-limitations)).
 4. **Segment** — if `HF_TOKEN` is set, each scraped posting is classified by Gemma (open-weight, via the HuggingFace free tier) into fit columns: management vs IC, salary range (lower/upper), office days, commute from Oakland, tooling modernity, and specialties. Without a token these columns are left blank.
@@ -43,11 +43,7 @@ Sign up at [api.search.brave.com](https://api.search.brave.com) and grab an API 
 | `HF_TOKEN` | No | Enables the [LLM segmentation columns](#llm-segmentation). Free token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (Read scope) — no card required. Also accept the Gemma license once at [huggingface.co/google/gemma-3-12b-it](https://huggingface.co/google/gemma-3-12b-it). |
 | `DEBUG` | No | See [DEBUG mode](#debug-mode). |
 
-A `.env` file works for local development, but the script doesn't load it automatically — export it into your shell first:
-
-```bash
-set -a && source .env && set +a
-```
+These can go in a `.env` file in the repo root — the script loads it automatically at startup, so there's no need to `source` it first. Real environment variables take precedence over `.env` values.
 
 ## Usage
 
