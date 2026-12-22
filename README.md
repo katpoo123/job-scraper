@@ -5,6 +5,7 @@ Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings on Google 
 ## How it works
 
 1. **Search** — for each (search term × ATS site) combination, queries Google through SerpApi with a `site:` filter (e.g. `site:jobs.ashbyhq.com "head of data"`).
+   - It also reads the full job board of every company in the sheet's `Tracked Companies` tab (see [Tracked companies](#tracked-companies)).
 2. **Validate & dedupe** — filters results down to URLs that match each platform's individual-job-posting pattern, strips tracking parameters, then drops any job already present in the Google Sheet.
 3. **Scrape** — for each new URL, extracts title, company, location, remote status, salary, and description:
    - **Ashby**, **Workday**, and **Rippling** postings are JavaScript apps, so these are rendered with Playwright (headless Chromium) before parsing.
@@ -49,7 +50,7 @@ These can go in a `.env` file in the repo root — the script loads it automatic
 ## Usage
 
 ```bash
-python3 job_scraper.py --mode <full|incremental|smoke> [--title "..."] [--pages N]
+python3 job_scraper.py --mode <full|incremental|smoke|tracked> [--title "..."] [--pages N]
 ```
 
 ### `--mode`
@@ -59,6 +60,7 @@ python3 job_scraper.py --mode <full|incremental|smoke> [--title "..."] [--pages 
 | `full` | past year | all search terms × all ATS sites | occasional broad sweeps to backfill or catch anything missed |
 | `incremental` (default) | past week | all search terms × all ATS sites | normal scheduled runs |
 | `smoke` | past day | first search term × first ATS site only, 1 page | fast sanity check that search → scrape → sheet-write still works end to end |
+| `tracked` | any open job | companies in the `Tracked Companies` tab only | checking those companies without using any SerpApi searches |
 
 ### `--title`
 
@@ -68,16 +70,16 @@ Job title to search for. Repeatable — pass it more than once to search multipl
 python3 job_scraper.py --title "head of data" --title "director of analytics"
 ```
 
-If `--title` is omitted entirely, the search defaults to `["head of data", "lead data scientist", "staff data scientist", "director of analytics"]`. With `--mode smoke`, only the first title is used regardless of how many are supplied (whether from `--title` or the default), since smoke mode is meant to stay fast.
+If `--title` is omitted entirely, the search defaults to `["head of data", "lead data scientist", "staff data scientist", "director of analytics", "ai product owner", "ai product manager"]`. With `--mode smoke`, only the first title is used regardless of how many are supplied (whether from `--title` or the default), since smoke mode is meant to stay fast.
 
 ### `--pages`
 
-Google result pages (about 10 results each) to read per title and ATS site; default 1. Each page costs one SerpApi search, so a run uses up to titles × 6 site domains × pages: 24 for the four default titles. The script checks the remaining quota first and stops if the run might not fit. Smoke mode uses 1 search.
+Google result pages (about 10 results each) to read per title and ATS site; default 1. Each page costs one SerpApi search, so a run uses up to titles × 6 site domains × pages: 36 for the six default titles. The script checks the remaining quota first and stops if the run might not fit. Smoke mode uses 1 search.
 
 Examples:
 
 ```bash
-# Normal scheduled run (defaults to "head of data")
+# Normal scheduled run (default titles plus tracked companies)
 python3 job_scraper.py
 
 # Search multiple titles in one run
@@ -89,6 +91,16 @@ python3 job_scraper.py --mode smoke
 # Broad sweep across the full past year
 python3 job_scraper.py --mode full
 ```
+
+## Tracked companies
+
+Google doesn't surface every posting. For companies you specifically care about, add a row to the `Tracked Companies` tab in the Google Sheet (created on the first run that needs it):
+
+| Company | Job Board Link |
+|---|---|
+| Example Co | `https://jobs.lever.co/example` |
+
+The link can be the company's Ashby, Greenhouse, or Lever board, or any posting on it. Every `full`, `incremental`, and `tracked` run reads the board's public feed and adds all open jobs that pass the location filter, whatever the title or posting date. This uses no SerpApi searches. Workday and Rippling boards can't be tracked yet. Neither can Greenhouse companies that redirect postings to their own website; the run says so when it finds one.
 
 ## Output schema
 

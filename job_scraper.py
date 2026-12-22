@@ -23,7 +23,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -72,6 +72,7 @@ MODE_FRESHNESS = {
     "full": "qdr:y",
     "incremental": "qdr:w",
     "smoke": "qdr:d",
+    "tracked": None,  # tracked companies only, no Google searches
 }
 
 # Used when --title isn't passed at all.
@@ -80,7 +81,13 @@ DEFAULT_SEARCH_TERMS = [
     "lead data scientist",
     "staff data scientist",
     "director of analytics",
+    "ai product owner",
+    "ai product manager",
 ]
+
+# Sheet tab listing companies whose whole job board is checked on every run.
+TRACKED_WORKSHEET = "Tracked Companies"
+TRACKED_HEADERS = ["Company", "Job Board Link"]
 
 # Maps URL domain fragment → ATS label written to the sheet
 ATS_SITES = {
@@ -246,6 +253,82 @@ def google_search(query: str, page: int = 0, freshness: Optional[str] = None) ->
     results = data.get("organic_results") or []
     urls = [r["link"] for r in results if isinstance(r, dict) and r.get("link")]
     return urls, bool((data.get("serpapi_pagination") or {}).get("next"))
+
+
+# ---------------------------------------------------------------------------
+# Tracked companies (public job-board feeds)
+# ---------------------------------------------------------------------------
+
+def fetch_board_urls(link: str) -> list[str]:
+    """Return every open posting on a company's Ashby, Greenhouse, or Lever board.
+
+    `link` can be the board itself or any posting on it. Raises SearchError when
+    the link isn't a supported board or its feed can't be read.
+    """
+    link = link.strip()
+    parts = urlsplit(link if "://" in link else f"https://{link}")
+    segments = [s for s in parts.path.split("/") if s]
+    slug = quote(unquote(segments[0]), safe="") if segments else ""
+    host = parts.netloc.lower()
+    if not slug or slug == "embed":
+        raise SearchError("link has no company name in it")
+    if host == "jobs.ashbyhq.com":
+        feed = f"https://api.ashbyhq.com/posting-api/job-board/{slug}"
+    elif host in ("boards.greenhouse.io", "job-boards.greenhouse.io"):
+        feed = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
+    elif host == "jobs.lever.co":
+        feed = f"https://api.lever.co/v0/postings/{slug}?mode=json"
+    else:
+        raise SearchError("only Ashby, Greenhouse, and Lever boards can be tracked")
+
+    try:
+        resp = requests.get(feed, headers={"User-Agent": SCRAPE_HEADERS["User-Agent"]}, timeout=30)
+        data = resp.json() if resp.ok else None
+    except (requests.RequestException, ValueError) as e:
+        raise SearchError(f"job feed failed: {type(e).__name__}")
+    if not resp.ok:
+        raise SearchError(f"job feed returned HTTP {resp.status_code}")
+    # Lever returns a bare list; the other two wrap it in {"jobs": [...]}.
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(jobs, list):
+        raise SearchError("job feed had an unexpected format")
+
+    urls = []
+    for job in jobs:
+        if not isinstance(job, dict) or not job.get("id") or job.get("isListed") is False:
+            continue
+        if "greenhouse" in host:
+            urls.append(f"https://job-boards.greenhouse.io/{slug}/jobs/{job['id']}")
+        else:
+            urls.append(f"https://{host}/{slug}/{job['id']}")
+
+    if urls and "greenhouse" in host:
+        # Some companies redirect Greenhouse postings to their own site, which
+        # the scraper can't read. Say so once instead of skipping every job.
+        try:
+            final_host = urlsplit(requests.get(urls[0], headers=SCRAPE_HEADERS, timeout=30).url).netloc
+        except requests.RequestException as e:
+            raise SearchError(f"job board failed: {type(e).__name__}")
+        if not final_host.endswith("greenhouse.io"):
+            raise SearchError(f"jobs are hosted on {final_host}, which the scraper can't read")
+    return urls
+
+
+def get_tracked_companies(spreadsheet) -> list[tuple[str, str]]:
+    """Return (company, link) rows from the tracking tab, creating it if missing."""
+    try:
+        worksheet = spreadsheet.worksheet(TRACKED_WORKSHEET)
+    except gspread.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(title=TRACKED_WORKSHEET, rows=200, cols=len(TRACKED_HEADERS))
+        worksheet.append_row(TRACKED_HEADERS)
+    companies = []
+    for row in worksheet.get_all_values()[1:]:
+        name, link = (row + ["", ""])[:2]
+        if link.strip():
+            companies.append((name.strip() or link.strip(), link.strip()))
+        elif name.strip():
+            print(f"  {name.strip()}: no job board link in the sheet, skipping.")
+    return companies
 
 
 # ---------------------------------------------------------------------------
@@ -1112,13 +1195,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=["full", "incremental", "smoke"],
+        choices=["full", "incremental", "smoke", "tracked"],
         default="incremental",
         help=(
             "full: past-year freshness, all search terms and ATS sites (broadest, slowest); "
             "incremental: past-week freshness, all search terms and ATS sites (default, for scheduled runs); "
             "smoke: past-day freshness, first search term and first ATS site only, 1 page "
-            "(fast end-to-end test of search -> scrape -> sheet write)"
+            "(fast end-to-end test of search -> scrape -> sheet write); "
+            "tracked: only the companies in the sheet's Tracked Companies tab, no Google searches"
         ),
     )
     parser.add_argument(
@@ -1153,10 +1237,13 @@ def main():
     title_terms = args.title if args.title else DEFAULT_SEARCH_TERMS
     search_terms = title_terms[:1] if args.mode == "smoke" else title_terms
     ats_domains = list(ATS_SITES)[:1] if args.mode == "smoke" else list(ATS_SITES)
+    if args.mode == "tracked":
+        search_terms = []
     max_pages = 1 if args.mode == "smoke" or DEBUG else args.pages
 
     print(f"Mode: {args.mode} (freshness={freshness or 'none'})")
-    check_search_quota(len(search_terms) * len(ats_domains) * max_pages)
+    if search_terms:
+        check_search_quota(len(search_terms) * len(ats_domains) * max_pages)
     check_llm()
     print("Connecting to Google Sheet...")
     worksheet = get_sheet(SHEET_ID)
@@ -1167,6 +1254,23 @@ def main():
     new_urls: list[str] = []
     seen: set[str] = {job_key(u) for u in existing_urls}
     failed_searches = 0
+    failed_boards = 0
+
+    if args.mode != "smoke":
+        print("Checking tracked companies...")
+        for company, link in get_tracked_companies(worksheet.spreadsheet):
+            try:
+                board_urls = fetch_board_urls(link)
+            except SearchError as e:
+                failed_boards += 1
+                print(f"  {company}: failed: {e}")
+                continue
+            fresh = [u for u in board_urls if job_key(u) not in seen]
+            if DEBUG:
+                fresh = fresh[:DEBUG_LIMIT_PER_COMBO]
+            seen.update(job_key(u) for u in fresh)
+            new_urls.extend(fresh)
+            print(f"  {company}: {len(board_urls)} open job(s), {len(fresh)} not in the sheet yet.")
 
     for term in search_terms:
         for domain in ats_domains:
@@ -1245,8 +1349,11 @@ def main():
         print(f"Appended {appended} new job(s) to the sheet.")
     else:
         print("No new jobs to add.")
-    if failed_searches:
-        sys.exit(f"{failed_searches} search(es) failed, so this run may have missed jobs.")
+    if failed_searches or failed_boards:
+        sys.exit(
+            f"{failed_searches} search(es) and {failed_boards} tracked company board(s) failed, "
+            "so this run may have missed jobs."
+        )
 
 
 if __name__ == "__main__":
