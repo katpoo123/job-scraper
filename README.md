@@ -125,6 +125,8 @@ ollama serve            # leave running (or launch the Ollama app)
 ollama pull gemma3:4b   # ~3 GB, one time
 ```
 
+Heads-up: the Homebrew `ollama` formula installs Homebrew Python as a dependency, which puts a new `python3` ahead of the one you installed `requirements.txt` into. If `python3 job_scraper.py` then fails with `ModuleNotFoundError`, either run the scraper with `/usr/bin/python3`, or reinstall the dependencies under the new Python (`python3 -m pip install -r requirements.txt && python3 -m playwright install chromium`). Installing the Ollama app from [ollama.com/download](https://ollama.com/download) instead of Homebrew avoids this.
+
 `gemma3:4b` runs comfortably on a 16 GB Apple Silicon Mac at a few seconds per posting. With more RAM, `LLM_MODEL=gemma3:12b` (~8 GB) gives better judgments on the fuzzier columns.
 
 ## DEBUG mode
