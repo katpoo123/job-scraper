@@ -354,15 +354,6 @@ def fetch_board_jobs(link: str) -> list[dict]:
             "description": _feed_description(job),
         })
 
-    if postings and "greenhouse" in host:
-        # Some companies redirect Greenhouse postings to their own site, which
-        # the scraper can't read. Say so once instead of skipping every job.
-        try:
-            final_host = urlsplit(requests.get(postings[0]["url"], headers=SCRAPE_HEADERS, timeout=30).url).netloc
-        except requests.RequestException as e:
-            raise SearchError(f"job board failed: {type(e).__name__}")
-        if not final_host.endswith("greenhouse.io"):
-            raise SearchError(f"jobs are hosted on {final_host}, which the scraper can't read")
     return postings
 
 
@@ -1073,21 +1064,63 @@ def _ashby_description(soup: BeautifulSoup, jsonld: dict) -> str:
 # Greenhouse scraper (server-rendered — requests only)
 # ---------------------------------------------------------------------------
 
+def _greenhouse_api_job(url: str) -> dict:
+    """Read a posting from Greenhouse's public API, shaped like JSON-LD.
+
+    Returns {} (with the reason logged) if it's closed or can't be read.
+    """
+    m = re.search(r"greenhouse\.io/([^/]+)/jobs/(\d+)", url)
+    if not m:
+        return _skip("not a Greenhouse posting link")
+    api_url = f"https://boards-api.greenhouse.io/v1/boards/{m.group(1)}/jobs/{m.group(2)}?pay_transparency=true"
+    try:
+        resp = requests.get(api_url, headers={"User-Agent": SCRAPE_HEADERS["User-Agent"]}, timeout=15)
+        if resp.status_code == 404:
+            return _skip("posting is closed")
+        resp.raise_for_status()
+        data = resp.json()
+    except (requests.RequestException, ValueError) as e:
+        return _skip(f"couldn't read the posting ({type(e).__name__})")
+    if not isinstance(data, dict) or not isinstance(data.get("title"), str):
+        return _skip("Greenhouse returned an unexpected format")
+
+    jsonld = {"title": data["title"]}
+    if isinstance(data.get("company_name"), str):
+        jsonld["hiringOrganization"] = {"name": data["company_name"]}
+    if isinstance(data.get("content"), str):
+        jsonld["description"] = html.unescape(data["content"])
+    location = data.get("location")
+    if isinstance(location, dict) and isinstance(location.get("name"), str):
+        jsonld["jobLocation"] = {"address": location["name"]}
+    pay = data.get("pay_input_ranges")
+    pay = pay[0] if isinstance(pay, list) and pay and isinstance(pay[0], dict) else {}
+    low, high = pay.get("min_cents"), pay.get("max_cents")
+    if isinstance(low, int) and isinstance(high, int):
+        jsonld["baseSalary"] = {
+            "currency": pay.get("currency_type") or "USD",
+            "value": {"minValue": low // 100, "maxValue": high // 100},
+        }
+    return jsonld
+
+
 def scrape_greenhouse_job(url: str) -> dict:
     try:
         resp = requests.get(url, headers=SCRAPE_HEADERS, timeout=15)
-        resp.raise_for_status()
+        on_greenhouse = resp.ok and re.search(r"greenhouse\.io/[^/]+/jobs/\d+", resp.url)
     except requests.RequestException:
-        return {}
+        on_greenhouse = False
 
-    # Closed/missing postings redirect off the individual-job URL pattern —
-    # either to the company board (?error=true, bare company root) or
-    # entirely off Greenhouse to the company's own careers page.
-    if not re.search(r"greenhouse\.io/[^/]+/jobs/\d+", resp.url):
-        return {}
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    jsonld = _extract_jsonld(soup)
+    if on_greenhouse:
+        soup = BeautifulSoup(resp.text, "html.parser")
+        jsonld = _extract_jsonld(soup)
+    else:
+        # Redirected to the company's board or its own careers site (which may
+        # block us). That can mean closed, or just that the company hosts its
+        # postings itself.
+        jsonld = _greenhouse_api_job(url)
+        if not jsonld:
+            return {}
+        soup = BeautifulSoup(jsonld.get("description", ""), "html.parser")
     # A genuine board page shows "Current openings at <company>" as a visible
     # heading. Greenhouse's Remix app also embeds that phrase in a <script> data
     # blob on every real job page, so match visible text only — otherwise every
@@ -1096,7 +1129,7 @@ def scrape_greenhouse_job(url: str) -> dict:
         node.parent.name not in ("script", "style")
         for node in soup.find_all(string=re.compile(r"Current openings at", re.IGNORECASE))
     ):
-        return {}
+        return _skip("page is the company's job board, not a posting")
 
     # Title
     title = ""
