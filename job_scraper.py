@@ -9,7 +9,7 @@ Setup:
      GOOGLE_APPLICATION_CREDENTIALS env var to its path)
   4. Share the Google Sheet with the service account email
 
-The env vars above (plus the optional HF_TOKEN) may be placed in a .env
+The env vars above (plus the optional OLLAMA_URL / LLM_MODEL) may be placed in a .env
 file in the repo root; it is auto-loaded at startup, so no manual
 `source .env` is needed. Real environment variables take precedence.
 """
@@ -38,17 +38,16 @@ BRAVE_API_KEY = os.environ["BRAVE_API_KEY"]
 SHEET_ID = os.environ["GOOGLE_SHEET_ID"]
 CREDENTIALS_FILE = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "credentials.json")
 
-# Optional — free token at https://huggingface.co/settings/tokens. When unset,
-# the segmentation columns are left blank.
-HF_TOKEN = os.environ.get("HF_TOKEN", "")
-# Open-weight Gemma served through HuggingFace Inference Providers, which expose
-# an OpenAI-compatible chat endpoint. Gemma is a gated model — the token's account
-# must accept the license once at https://huggingface.co/google/gemma-3-12b-it.
-# Swap for gemma-3-4b-it (cheaper/faster) or gemma-3-27b-it (higher quality); run
-# GET /v1/models against the router to see which variants your providers serve.
-HF_MODEL = "google/gemma-3-12b-it"
-HF_URL = "https://router.huggingface.co/v1/chat/completions"
-SEGMENT_DELAY_SECONDS = 2  # HF free tier is credit-metered; small pause to be safe
+# Segmentation runs on a local open-weight model served by Ollama
+# (https://ollama.com), through its OpenAI-compatible chat endpoint. Nothing
+# leaves the machine and nothing is billed. Setup: install Ollama, then
+# `ollama pull gemma3:4b`. If Ollama isn't running or the model isn't pulled,
+# the segmentation columns are left blank. Override with LLM_MODEL (e.g.
+# gemma3:12b for higher quality, if you have the RAM) or OLLAMA_URL.
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
+LLM_MODEL = os.environ.get("LLM_MODEL", "gemma3:4b")
+LLM_CHAT_URL = f"{OLLAMA_URL}/v1/chat/completions"
+LLM_TIMEOUT_SECONDS = 180  # local inference; the first call also loads the model
 
 BRAVE_SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -258,18 +257,29 @@ def _extract_salary(soup: BeautifulSoup, jsonld: dict) -> str:
 # Ashby scraper (React app — requires Playwright)
 # ---------------------------------------------------------------------------
 
+def _skip(reason: str) -> dict:
+    """Log why a posting produced no row, and return the empty job."""
+    print(f"    Skipped: {reason}")
+    return {}
+
+
+# Ashby's dead-posting pages: "Job not found" for a closed posting, "Page not
+# found" when the company slug itself is gone. Both render with HTTP 200.
+_ASHBY_DEAD_RE = re.compile(r"\b(?:Job|Page) not found\b", re.IGNORECASE)
+
+
 def scrape_ashby_job(page: Page, url: str) -> dict:
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
     except PlaywrightTimeoutError:
         pass
-    except Exception:
-        return {}
+    except Exception as e:
+        return _skip(f"page failed to load ({e.__class__.__name__})")
 
     # Closed/missing postings redirect off the individual-job URL pattern —
     # either to the company's job list (no uuid) or off Ashby entirely.
     if not _UUID_RE.search(page.url):
-        return {}
+        return _skip("redirected away from the posting (closed)")
 
     JOB_SELECTORS = [
         '[class*="jobPosting"]',
@@ -294,15 +304,22 @@ def scrape_ashby_job(page: Page, url: str) -> dict:
 
     html = page.content()
     soup = BeautifulSoup(html, "html.parser")
-    if soup.find(string=re.compile(r"Job not found", re.IGNORECASE)):
-        return {}
     jsonld = _extract_jsonld(soup)
+    # Only trust the not-found text on a page without posting data: a live
+    # posting's description can itself mention "page not found".
+    if not jsonld and soup.find(string=_ASHBY_DEAD_RE):
+        return _skip("Ashby shows a not-found page (posting closed or removed)")
 
     title = _ashby_title(soup, jsonld)
+    # Every live posting seen carries JobPosting JSON-LD; a page without it
+    # whose title is just Ashby's generic "Jobs" is an error page in a form
+    # the check above doesn't know yet.
+    if not jsonld and title.strip().lower() in ("", "jobs"):
+        return _skip("no posting data on the page (likely closed or removed)")
     company = _ashby_company(soup, url, jsonld)
     location_raw, remote = _ashby_location_remote(soup, jsonld)
     if not is_us_location(location_raw):
-        return {}
+        return _skip(f"non-US location ({location_raw})")
     salary = _extract_salary(soup, jsonld)
     description = _ashby_description(soup, jsonld)
 
@@ -827,12 +844,12 @@ def scrape_job(browser_page: Page, url: str) -> dict:
     # A posting with no extractable title is a dead/error page some check
     # above didn't recognize — never write it to the sheet.
     if job and not job.get("title"):
-        return {}
+        return _skip("no title found (dead or error page)")
     return job
 
 
 # ---------------------------------------------------------------------------
-# LLM segmentation (Gemma via HuggingFace free tier)
+# LLM segmentation (Gemma via local Ollama)
 # ---------------------------------------------------------------------------
 
 SEGMENT_PROMPT = """\
@@ -884,9 +901,40 @@ Posting:
 """
 
 
+# Set by check_llm() at startup; False means segmentation is skipped this run.
+_llm_available = False
+
+
+def check_llm() -> bool:
+    """Confirm Ollama is reachable and serves LLM_MODEL. Prints why if not."""
+    global _llm_available
+    try:
+        resp = requests.get(f"{OLLAMA_URL}/v1/models", timeout=5)
+        resp.raise_for_status()
+        body = resp.json()
+    except (requests.RequestException, ValueError) as e:
+        print(f"Ollama not reachable at {OLLAMA_URL} ({e.__class__.__name__}) — "
+              "segmentation columns will be left blank. Start it with `ollama serve`.")
+        _llm_available = False
+        return False
+    models = body.get("data") if isinstance(body, dict) else None
+    ids = {m.get("id") for m in models or [] if isinstance(m, dict)}
+    # Ollama lists "gemma3:4b"; accept a bare name too, which means ":latest".
+    wanted = {LLM_MODEL, f"{LLM_MODEL}:latest"}
+    if not ids & wanted:
+        print(f"Model {LLM_MODEL} isn't pulled in Ollama — segmentation columns "
+              f"will be left blank. Run `ollama pull {LLM_MODEL}`.")
+        _llm_available = False
+        return False
+    print(f"Segmenting with {LLM_MODEL} via Ollama at {OLLAMA_URL}.")
+    _llm_available = True
+    return True
+
+
 def segment_job(job: dict) -> dict:
-    """Classify a scraped job into the segmentation columns via Gemma (HuggingFace)."""
-    if not HF_TOKEN:
+    """Classify a scraped job into the segmentation columns via a local Ollama model."""
+    global _llm_available
+    if not _llm_available:
         return {}
 
     posting = json.dumps({
@@ -898,7 +946,7 @@ def segment_job(job: dict) -> dict:
         "description": job.get("description", ""),
     })
     payload = {
-        "model": HF_MODEL,
+        "model": LLM_MODEL,
         # Gemma has no system role — the whole instruction goes in the user turn.
         "messages": [{"role": "user", "content": SEGMENT_PROMPT + posting}],
         "response_format": {"type": "json_object"},
@@ -906,34 +954,26 @@ def segment_job(job: dict) -> dict:
     }
 
     data = {}
-    for attempt in range(2):
-        try:
-            resp = requests.post(
-                HF_URL,
-                headers={"Authorization": f"Bearer {HF_TOKEN}"},
-                json=payload,
-                timeout=60,
-            )
-            if resp.status_code == 429 and attempt == 0:
-                print("    HuggingFace rate limit hit; waiting 60s...")
-                time.sleep(60)
-                continue
-            resp.raise_for_status()
-            text = resp.json()["choices"][0]["message"]["content"]
-            if not text:
-                # Some providers return null/empty content (filtered or empty
-                # completion); treat it as a failure, not a crash.
-                raise ValueError("empty completion content")
-            # Gemma occasionally wraps JSON in ```json fences — strip them.
-            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
-            data = json.loads(text)
-            break
-        except (requests.RequestException, KeyError, IndexError, ValueError) as e:
-            # json.JSONDecodeError is a subclass of ValueError, so it's covered.
-            print(f"    Segmentation failed: {e}")
-            break
+    try:
+        resp = requests.post(LLM_CHAT_URL, json=payload, timeout=LLM_TIMEOUT_SECONDS)
+        resp.raise_for_status()
+        body = resp.json()
+        text = body["choices"][0]["message"]["content"]
+        if not text:
+            # An empty completion is a failure, not a crash.
+            raise ValueError("empty completion content")
+        # Gemma occasionally wraps JSON in ```json fences — strip them.
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+        data = json.loads(text)
+    except requests.ConnectionError:
+        # Ollama went away mid-run: stop trying rather than fail on every row.
+        print(f"    Lost connection to Ollama at {OLLAMA_URL}; skipping "
+              "segmentation for the rest of this run.")
+        _llm_available = False
+    except (requests.RequestException, KeyError, IndexError, TypeError, ValueError) as e:
+        # json.JSONDecodeError is a subclass of ValueError, so it's covered.
+        print(f"    Segmentation failed: {e}")
 
-    time.sleep(SEGMENT_DELAY_SECONDS)  # stay under the free-tier rate limit
     # A provider that ignores response_format can return valid non-object JSON
     # (an array or scalar); fall back to blank columns rather than crashing.
     if not isinstance(data, dict):
@@ -1035,8 +1075,7 @@ def main():
     mode_max_pages = 1 if args.mode == "smoke" else MAX_PAGES
 
     print(f"Mode: {args.mode} (freshness={freshness or 'none'})")
-    if not HF_TOKEN:
-        print("HF_TOKEN not set — segmentation columns will be left blank.")
+    check_llm()
     print("Connecting to Google Sheet...")
     worksheet = get_sheet(SHEET_ID)
     existing_urls = ensure_headers(worksheet)

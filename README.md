@@ -10,7 +10,7 @@ Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings via the Br
    - **Ashby**, **Workday**, and **Rippling** postings are JavaScript apps, so these are rendered with Playwright (headless Chromium) before parsing.
    - **Greenhouse** and **Lever** postings are server-rendered, so these are fetched directly with `requests` + BeautifulSoup.
    - Non-US postings are filtered out based on location text (see [Known limitations](#known-limitations)).
-4. **Segment** — if `HF_TOKEN` is set, each scraped posting is classified by Gemma (open-weight, via the HuggingFace free tier) into fit columns: management vs IC, salary range (lower/upper), office days, commute from Oakland, tooling modernity, and specialties. Without a token these columns are left blank.
+4. **Segment** — if [Ollama](https://ollama.com) is running locally with the model pulled, each scraped posting is classified by Gemma (open-weight, run on your own machine — free, nothing sent to a third party) into fit columns: management vs IC, salary range (lower/upper), office days, commute from Oakland, tooling modernity, and specialties. Without Ollama these columns are left blank.
 5. **Write** — appends new rows to the `Jobs` worksheet in the target Google Sheet.
 
 ## Setup
@@ -40,7 +40,8 @@ Sign up at [api.search.brave.com](https://api.search.brave.com) and grab an API 
 | `BRAVE_API_KEY` | Yes | Brave Search API key from step 2. |
 | `GOOGLE_SHEET_ID` | Yes | The ID from the target sheet's URL (`.../spreadsheets/d/<THIS_PART>/edit`). |
 | `GOOGLE_APPLICATION_CREDENTIALS` | No | Path to the service account key, if not `credentials.json` in the project root. |
-| `HF_TOKEN` | No | Enables the [LLM segmentation columns](#llm-segmentation). Free token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (Read scope) — no card required. Also accept the Gemma license once at [huggingface.co/google/gemma-3-12b-it](https://huggingface.co/google/gemma-3-12b-it). |
+| `LLM_MODEL` | No | Ollama model for the [LLM segmentation columns](#llm-segmentation). Default `gemma3:4b`. |
+| `OLLAMA_URL` | No | Where Ollama listens. Default `http://localhost:11434`. |
 | `DEBUG` | No | See [DEBUG mode](#debug-mode). |
 
 These can go in a `.env` file in the repo root — the script loads it automatically at startup, so there's no need to `source` it first. Real environment variables take precedence over `.env` values.
@@ -110,9 +111,23 @@ Each row appended to the `Jobs` worksheet has these columns:
 
 ## LLM segmentation
 
-The last seven columns are produced by a single Gemma call per posting (`google/gemma-3-12b-it`, an open-weight model served via [HuggingFace Inference Providers](https://huggingface.co/docs/inference-providers)), requested in JSON mode. The prompt encodes the screening rubric — IC-leaning roles over people management, a normalized numeric salary range, commute buckets relative to Oakland (bike distance to Berkeley/Emeryville, BART to SF), a modern-stack rating anchored on Fivetran/dbt/Snowflake/Hex, and a specialty label. Edit `SEGMENT_PROMPT` in `job_scraper.py` to change the rubric.
+The last seven columns are produced by a single Gemma call per posting (`gemma3:4b` by default, an open-weight model run locally by [Ollama](https://ollama.com)), requested in JSON mode. The prompt encodes the screening rubric — IC-leaning roles over people management, a normalized numeric salary range, commute buckets relative to Oakland (bike distance to Berkeley/Emeryville, BART to SF), a modern-stack rating anchored on Fivetran/dbt/Snowflake/Hex, and a specialty label. Edit `SEGMENT_PROMPT` in `job_scraper.py` to change the rubric.
 
-Segmentation is best-effort: if the call fails or `HF_TOKEN` is unset, the row is still written with those columns blank. The script sleeps 2s between calls; the HuggingFace free tier is credit-metered rather than strictly rate-limited, so a very large run could exhaust the monthly free credit.
+Segmentation is best-effort: if Ollama isn't running, the model isn't pulled, or a call fails, the row is still written with those columns blank. The script checks Ollama once at startup and says which of these it found.
+
+### Local model setup
+
+Segmentation runs entirely on your machine through [Ollama](https://ollama.com), so there is no API key, account or bill.
+
+```bash
+brew install ollama
+ollama serve            # leave running (or launch the Ollama app)
+ollama pull gemma3:4b   # ~3 GB, one time
+```
+
+Heads-up: the Homebrew `ollama` formula installs Homebrew Python as a dependency, which puts a new `python3` ahead of the one you installed `requirements.txt` into. If `python3 job_scraper.py` then fails with `ModuleNotFoundError`, either run the scraper with `/usr/bin/python3`, or reinstall the dependencies under the new Python (`python3 -m pip install -r requirements.txt && python3 -m playwright install chromium`). Installing the Ollama app from [ollama.com/download](https://ollama.com/download) instead of Homebrew avoids this.
+
+`gemma3:4b` runs comfortably on a 16 GB Apple Silicon Mac at a few seconds per posting. With more RAM, `LLM_MODEL=gemma3:12b` (~8 GB) gives better judgments on the fuzzier columns.
 
 ## DEBUG mode
 
