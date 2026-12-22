@@ -9,7 +9,7 @@ Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings on Google 
 3. **Scrape** — for each new URL, extracts title, company, location, remote status, salary, and description:
    - **Ashby**, **Workday**, and **Rippling** postings are JavaScript apps, so these are rendered with Playwright (headless Chromium) before parsing.
    - **Greenhouse** and **Lever** postings are server-rendered, so these are fetched directly with `requests` + BeautifulSoup.
-   - Non-US postings are filtered out based on location text (see [Known limitations](#known-limitations)).
+   - Only jobs in California, or remote within the US, are kept (see [Location filter](#location-filter)).
 4. **Segment** — if [Ollama](https://ollama.com) is running locally with the model pulled, each scraped posting is classified by Gemma (open-weight, run on your own machine — free, nothing sent to a third party) into fit columns: management vs IC, salary range (lower/upper), office days, commute from Oakland, tooling modernity, and specialties. Without Ollama these columns are left blank.
 5. **Write** — appends new rows to the `Jobs` worksheet in the target Google Sheet.
 
@@ -90,6 +90,20 @@ python3 job_scraper.py --mode smoke
 python3 job_scraper.py --mode full
 ```
 
+## Location filter
+
+| Posting | Result |
+|---|---|
+| Any of its locations is in California, on-site or not | kept |
+| Remote and open to the US: `Remote`, `US - Remote`, or a US location on a posting labelled remote | kept |
+| On-site or hybrid elsewhere in the US | skipped |
+| Outside the US, including remote jobs limited to another country or region | skipped |
+| Location missing, unrecognized, or just `United States` | kept, and logged as `Kept, check by hand` |
+
+Every skip is logged with its reason. Remote status comes from the site's own workplace label, or from the title or location text where there is none (Greenhouse, Rippling). A job limited to residents of another US state (`Remote - TX`) is still kept.
+
+The place lists (`_FOREIGN_PLACES`, `_CALIFORNIA_CITIES`, `_OTHER_US_PLACES`) are in `job_scraper.py`. After changing them, run `python3 -m unittest test_locations`.
+
 ## Output schema
 
 Each row appended to the `Jobs` worksheet has these columns:
@@ -98,8 +112,8 @@ Each row appended to the `Jobs` worksheet has these columns:
 |---|---|
 | Title | Job title |
 | Company | Employer name |
-| Location | Raw location text as scraped |
-| Remote | `Yes` / `No` |
+| Location | Location text as scraped; if there are several, California ones come first |
+| Remote | `Yes` only if the posting is labelled remote; hybrid jobs are `No` |
 | Salary | Extracted from structured data or free text, if present |
 | URL | Canonical job posting URL — used as the dedup key against existing rows |
 | Date Found | Date the scraper found the posting (`YYYY-MM-DD`) |
@@ -143,6 +157,6 @@ Set `DEBUG=1` to:
 ## Known limitations
 
 - Only Ashby, Greenhouse, Lever, Workday, and Rippling are supported — other ATS platforms aren't recognized.
-- US-location filtering is heuristic (keyword and state-name matching against the scraped location text), not geocoding — ambiguous locations (e.g. just "Remote") are kept by default.
+- The [location filter](#location-filter) is heuristic, not geocoding: it matches location text against built-in place lists, so a place missing from them counts as unknown.
 - The past-day/week/year filter uses Google's own date for a page, which can be later than the posting date, so `incremental` runs also surface some older postings.
 - ATS sites are a hardcoded list in the script, not yet exposed as a CLI argument (search terms are, via `--title`).
