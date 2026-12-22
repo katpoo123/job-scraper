@@ -451,7 +451,7 @@ _FOREIGN_PLACES = {
     "EC": "ecuador: quito, guayaquil",
     "EE": "estonia: tallinn, tartu",
     "EG": "egypt: cairo, giza",
-    "ES": "spain, espana: madrid, barcelona, malaga, seville, bilbao, zaragoza, catalonia",
+    "ES": "spain, espana, espanha: madrid, barcelona, malaga, seville, bilbao, zaragoza, catalonia",
     "ET": "ethiopia: addis ababa",
     "FI": "finland: helsinki, espoo, tampere",
     "FR": "france: paris, lyon, marseille, toulouse, bordeaux, lille, nantes, grenoble, "
@@ -591,6 +591,16 @@ _CALIFORNIA_CITIES = (
 # Of those, the ones where a following state wins ("Pasadena, TX"). For the
 # rest it is another location in a list ("San Francisco, New York").
 _SHARED_CITY_NAMES = {"pasadena", "carlsbad", "fremont", "burbank", "hayward", "long beach", "santa rosa"}
+# Spanish names that also exist abroad ("San Jose, Costa Rica"): a country named
+# later in the same location wins, unless a US state comes first.
+_SPANISH_CITY_NAMES = {
+    "san jose", "san carlos", "san mateo", "san rafael", "santa ana", "santa barbara",
+    "santa clara", "santa cruz", "santa monica", "santa rosa",
+}
+_SPANISH_NAME_COUNTRIES = {
+    "AR", "BO", "BR", "CL", "CO", "CR", "CU", "DO", "EC", "ES", "GT", "HN", "MX", "NI", "PA", "PE",
+    "PH", "PT", "PY", "SV", "UY", "VE",
+}
 _OTHER_US_PLACES = (
     "seattle, bellevue, redmond, kirkland, portland, denver, boulder, salt lake city, lehi, phoenix, "
     "scottsdale, tempe, las vegas, reno, boise, austin, dallas, plano, houston, san antonio, chicago, "
@@ -723,8 +733,11 @@ def _region(segment: str) -> Optional[str]:
         elif kind == "ca_city":
             if state_follows and text.lower() in _SHARED_CITY_NAMES:
                 continue  # "Pasadena, TX": the state decides
-            if text.lower() == "san jose" and adjoining and adjoining[0] == "country":
-                continue  # "San Jose, Costa Rica"
+            if (
+                text.lower() in _SPANISH_CITY_NAMES
+                and after and after[0] in ("country", "code") and after[1] in _SPANISH_NAME_COUNTRIES
+            ):
+                continue  # "San Jose, Costa Rica", "Santa Barbara 1, Planta 2, Spain"
             found.add(CALIFORNIA)
         elif kind in ("state", "abbr"):
             if _is_us_state(segment, hits, i):

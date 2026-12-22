@@ -18,6 +18,7 @@ IN_CALIFORNIA = [
     "New York, NY; San Francisco, CA", "San Francisco, London, Dublin", "London, UK | Oakland, CA", "San Francisco, CA, Toronto, ON",
     "San Francisco, CA; Toronto, Canada", "San Francisco, New York", "Seattle, San Francisco, New York, Chicago",
     "SEA, SF, NY, Toronto", "South San Francisco, New York City", "Pasadena, CA",
+    "Santa Barbara", "Santa Barbara, CA", "Santa Clara, CA; Madrid, Spain", "San Jose, California, Mexico",
 ]
 US_REMOTE = [
     "Remote", "US - Remote", "Remote (US)", "Remote (United States)", "US-Remote", "Remote, AMER", "Remote - TX",
@@ -38,6 +39,8 @@ OUTSIDE_US = [
     "Toronto, CA", "Montreal, Quebec, CA", "Hybrid (Toronto, ON, CA)", "Kanata, Ontario, CA", "Ontario, CAN", "CA - Toronto",
     "CA - Remote; CA - Toronto", "Bangalore, IN", "IN - Bangalore", "DE - Berlin", "IL - Tel Aviv", "Bogota, CO",
     "Perth, WA", "Perth, WA, Australia", "Chennai, TN, India", "Milan, MI, Italy", "Tbilisi, Georgia",
+    # Spanish city names that are also in California
+    "SANTA BARBARA 1-PLANTA SEGUNDA, Espanha", "Santa Cruz, Bolivia", "San Jose, CR", "Santa Clara, Cuba",
 ]
 
 
