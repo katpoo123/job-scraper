@@ -847,7 +847,7 @@ def scrape_job(browser_page: Page, url: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# LLM segmentation (Gemma via HuggingFace free tier)
+# LLM segmentation (Gemma via local Ollama)
 # ---------------------------------------------------------------------------
 
 SEGMENT_PROMPT = """\
