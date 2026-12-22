@@ -4,7 +4,7 @@ import os
 import unittest
 
 # job_scraper reads these at import time; nothing here uses them.
-for _var in ("BRAVE_API_KEY", "SERPAPI_API_KEY", "GOOGLE_SHEET_ID"):
+for _var in ("SERPAPI_API_KEY", "GOOGLE_SHEET_ID"):
     os.environ.setdefault(_var, "unused")
 
 from job_scraper import (  # noqa: E402
