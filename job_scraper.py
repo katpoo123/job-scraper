@@ -304,9 +304,11 @@ def scrape_ashby_job(page: Page, url: str) -> dict:
 
     html = page.content()
     soup = BeautifulSoup(html, "html.parser")
-    if soup.find(string=_ASHBY_DEAD_RE):
-        return _skip("Ashby shows a not-found page (posting closed or removed)")
     jsonld = _extract_jsonld(soup)
+    # Only trust the not-found text on a page without posting data: a live
+    # posting's description can itself mention "page not found".
+    if not jsonld and soup.find(string=_ASHBY_DEAD_RE):
+        return _skip("Ashby shows a not-found page (posting closed or removed)")
 
     title = _ashby_title(soup, jsonld)
     # Every live posting seen carries JobPosting JSON-LD; a page without it
