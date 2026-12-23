@@ -354,15 +354,6 @@ def fetch_board_jobs(link: str) -> list[dict]:
             "description": _feed_description(job),
         })
 
-    if postings and "greenhouse" in host:
-        # Some companies redirect Greenhouse postings to their own site, which
-        # the scraper can't read. Say so once instead of skipping every job.
-        try:
-            final_host = urlsplit(requests.get(postings[0]["url"], headers=SCRAPE_HEADERS, timeout=30).url).netloc
-        except requests.RequestException as e:
-            raise SearchError(f"job board failed: {type(e).__name__}")
-        if not final_host.endswith("greenhouse.io"):
-            raise SearchError(f"jobs are hosted on {final_host}, which the scraper can't read")
     return postings
 
 
@@ -451,7 +442,7 @@ _FOREIGN_PLACES = {
     "EC": "ecuador: quito, guayaquil",
     "EE": "estonia: tallinn, tartu",
     "EG": "egypt: cairo, giza",
-    "ES": "spain, espana: madrid, barcelona, malaga, seville, bilbao, zaragoza, catalonia",
+    "ES": "spain, espana, espanha: madrid, barcelona, malaga, seville, bilbao, zaragoza, catalonia",
     "ET": "ethiopia: addis ababa",
     "FI": "finland: helsinki, espoo, tampere",
     "FR": "france: paris, lyon, marseille, toulouse, bordeaux, lille, nantes, grenoble, "
@@ -591,6 +582,16 @@ _CALIFORNIA_CITIES = (
 # Of those, the ones where a following state wins ("Pasadena, TX"). For the
 # rest it is another location in a list ("San Francisco, New York").
 _SHARED_CITY_NAMES = {"pasadena", "carlsbad", "fremont", "burbank", "hayward", "long beach", "santa rosa"}
+# Spanish names that also exist abroad ("San Jose, Costa Rica"): a country named
+# later in the same location wins, unless a US state comes first.
+_SPANISH_CITY_NAMES = {
+    "san jose", "san carlos", "san mateo", "san rafael", "santa ana", "santa barbara",
+    "santa clara", "santa cruz", "santa monica", "santa rosa",
+}
+_SPANISH_NAME_COUNTRIES = {
+    "AR", "BO", "BR", "CL", "CO", "CR", "CU", "DO", "EC", "ES", "GT", "HN", "MX", "NI", "PA", "PE",
+    "PH", "PT", "PY", "SV", "UY", "VE",
+}
 _OTHER_US_PLACES = (
     "seattle, bellevue, redmond, kirkland, portland, denver, boulder, salt lake city, lehi, phoenix, "
     "scottsdale, tempe, las vegas, reno, boise, austin, dallas, plano, houston, san antonio, chicago, "
@@ -723,8 +724,11 @@ def _region(segment: str) -> Optional[str]:
         elif kind == "ca_city":
             if state_follows and text.lower() in _SHARED_CITY_NAMES:
                 continue  # "Pasadena, TX": the state decides
-            if text.lower() == "san jose" and adjoining and adjoining[0] == "country":
-                continue  # "San Jose, Costa Rica"
+            if (
+                text.lower() in _SPANISH_CITY_NAMES
+                and after and after[0] in ("country", "code") and after[1] in _SPANISH_NAME_COUNTRIES
+            ):
+                continue  # "San Jose, Costa Rica", "Santa Barbara 1, Planta 2, Spain"
             found.add(CALIFORNIA)
         elif kind in ("state", "abbr"):
             if _is_us_state(segment, hits, i):
@@ -1060,21 +1064,63 @@ def _ashby_description(soup: BeautifulSoup, jsonld: dict) -> str:
 # Greenhouse scraper (server-rendered — requests only)
 # ---------------------------------------------------------------------------
 
+def _greenhouse_api_job(url: str) -> dict:
+    """Read a posting from Greenhouse's public API, shaped like JSON-LD.
+
+    Returns {} (with the reason logged) if it's closed or can't be read.
+    """
+    m = re.search(r"greenhouse\.io/([^/]+)/jobs/(\d+)", url)
+    if not m:
+        return _skip("not a Greenhouse posting link")
+    api_url = f"https://boards-api.greenhouse.io/v1/boards/{m.group(1)}/jobs/{m.group(2)}?pay_transparency=true"
+    try:
+        resp = requests.get(api_url, headers={"User-Agent": SCRAPE_HEADERS["User-Agent"]}, timeout=15)
+        if resp.status_code == 404:
+            return _skip("posting is closed")
+        resp.raise_for_status()
+        data = resp.json()
+    except (requests.RequestException, ValueError) as e:
+        return _skip(f"couldn't read the posting ({type(e).__name__})")
+    if not isinstance(data, dict) or not isinstance(data.get("title"), str):
+        return _skip("Greenhouse returned an unexpected format")
+
+    jsonld = {"title": data["title"]}
+    if isinstance(data.get("company_name"), str):
+        jsonld["hiringOrganization"] = {"name": data["company_name"]}
+    if isinstance(data.get("content"), str):
+        jsonld["description"] = html.unescape(data["content"])
+    location = data.get("location")
+    if isinstance(location, dict) and isinstance(location.get("name"), str):
+        jsonld["jobLocation"] = {"address": location["name"]}
+    pay = data.get("pay_input_ranges")
+    pay = pay[0] if isinstance(pay, list) and pay and isinstance(pay[0], dict) else {}
+    low, high = pay.get("min_cents"), pay.get("max_cents")
+    if isinstance(low, int) and isinstance(high, int):
+        jsonld["baseSalary"] = {
+            "currency": pay.get("currency_type") or "USD",
+            "value": {"minValue": low // 100, "maxValue": high // 100},
+        }
+    return jsonld
+
+
 def scrape_greenhouse_job(url: str) -> dict:
     try:
         resp = requests.get(url, headers=SCRAPE_HEADERS, timeout=15)
-        resp.raise_for_status()
+        on_greenhouse = resp.ok and re.search(r"greenhouse\.io/[^/]+/jobs/\d+", resp.url)
     except requests.RequestException:
-        return {}
+        on_greenhouse = False
 
-    # Closed/missing postings redirect off the individual-job URL pattern —
-    # either to the company board (?error=true, bare company root) or
-    # entirely off Greenhouse to the company's own careers page.
-    if not re.search(r"greenhouse\.io/[^/]+/jobs/\d+", resp.url):
-        return {}
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    jsonld = _extract_jsonld(soup)
+    if on_greenhouse:
+        soup = BeautifulSoup(resp.text, "html.parser")
+        jsonld = _extract_jsonld(soup)
+    else:
+        # Redirected to the company's board or its own careers site (which may
+        # block us). That can mean closed, or just that the company hosts its
+        # postings itself.
+        jsonld = _greenhouse_api_job(url)
+        if not jsonld:
+            return {}
+        soup = BeautifulSoup(jsonld.get("description", ""), "html.parser")
     # A genuine board page shows "Current openings at <company>" as a visible
     # heading. Greenhouse's Remix app also embeds that phrase in a <script> data
     # blob on every real job page, so match visible text only — otherwise every
@@ -1083,7 +1129,7 @@ def scrape_greenhouse_job(url: str) -> dict:
         node.parent.name not in ("script", "style")
         for node in soup.find_all(string=re.compile(r"Current openings at", re.IGNORECASE))
     ):
-        return {}
+        return _skip("page is the company's job board, not a posting")
 
     # Title
     title = ""
@@ -1520,13 +1566,14 @@ commute — where the office is relative to Oakland, formatted "<bucket> — <ci
 - "Out of area": outside the Bay Area
 - "Remote/Unknown": fully remote or no location given
 
-tooling — rate the data stack, formatted "<rating> — <tools named in posting>"
-(just the rating when no tools are named):
-- "Modern": stack centers on tools like Fivetran, dbt, Snowflake, Hex, BigQuery,
-  Databricks, Airflow, or similar modern data platforms
+tooling — rate the data stack, formatted "<rating> — <tools>", where <tools> is a
+comma-separated list copied word for word from the posting. Never list a tool the
+posting doesn't mention:
+- "Modern": stack centers on cloud warehouses and modern data pipeline,
+  transformation, or notebook tools
 - "Mixed": both modern and legacy tools
-- "Legacy": mostly older tools like Tableau, Excel, SSIS, SSRS
-- "Unknown": no tools named
+- "Legacy": mostly spreadsheets and older BI or reporting tools
+- "Unknown": the posting names no tools
 
 specialties — the role's main domain(s), semicolon-separated, e.g.
 "Machine Learning; Product Analytics; BI; AI; Risk; Data Engineering;
@@ -1564,6 +1611,31 @@ def check_llm() -> bool:
     print(f"Segmenting with {LLM_MODEL} via Ollama at {OLLAMA_URL}.")
     _llm_available = True
     return True
+
+
+def _names_tool(tool: str, text: str) -> bool:
+    return bool(re.search(rf"(?<!\w){re.escape(tool)}(?!\w)", text, re.IGNORECASE))
+
+
+def _checked_tooling(tooling: str, text: str) -> str:
+    """Drop tools the model listed that the posting never names.
+
+    Small models invent them. A rating with no real tool behind it is a guess
+    too, so it becomes "Unknown".
+    """
+    rating, _, listed = tooling.partition("—")
+    tools = []
+    for item in re.split(r"[,;]", listed):
+        item = item.strip(" .")
+        # "AWS and dbt" or "TypeScript/JavaScript", unless named that way ("CI/CD")
+        parts = [item] if _names_tool(item, text) else re.split(r"/|\band\b|[()]", item)
+        tools += [p.strip() for p in parts if p.strip() and _names_tool(p.strip(), text)]
+    tools += [
+        t for t in STACK_TOOLS
+        if re.search(rf"\b{re.escape(t)}\b", text) and not any(_names_tool(t, named) for named in tools)
+    ]
+    unique = list({t.lower(): t for t in reversed(tools)}.values())[::-1]
+    return f"{rating.strip() or 'Unknown'} — {', '.join(unique)}" if unique else "Unknown"
 
 
 def segment_job(job: dict) -> dict:
@@ -1618,6 +1690,8 @@ def segment_job(job: dict) -> dict:
     # salary columns strictly numeric or blank.
     for field in ("salary_lower", "salary_upper"):
         out[field] = re.sub(r"\D", "", out[field])
+    if out["tooling"]:
+        out["tooling"] = _checked_tooling(out["tooling"], f"{job.get('title', '')}\n{job.get('description', '')}")
     return out
 
 

@@ -9,7 +9,7 @@ Searches Ashby, Greenhouse, Lever, Workday, and Rippling job postings on Google 
 2. **Validate & dedupe** — filters results down to URLs that match each platform's individual-job-posting pattern, strips tracking parameters, then drops any job already saved, including ones since deleted from the sheet.
 3. **Scrape** — for each new URL, extracts title, company, location, remote status, salary, and description:
    - **Ashby**, **Workday**, and **Rippling** postings are JavaScript apps, so these are rendered with Playwright (headless Chromium) before parsing.
-   - **Greenhouse** and **Lever** postings are server-rendered, so these are fetched directly with `requests` + BeautifulSoup.
+   - **Greenhouse** and **Lever** postings are server-rendered, so these are fetched directly with `requests` + BeautifulSoup. Greenhouse postings that redirect to the company's own site are read from Greenhouse's public API instead.
    - Only jobs in California, or remote within the US, are kept (see [Location filter](#location-filter)).
    - Jobs that don't look relevant are skipped (see [Relevance](#relevance)).
 4. **Segment** — if [Ollama](https://ollama.com) is running locally with the model pulled, each scraped posting is classified by Gemma (open-weight, run on your own machine — free, nothing sent to a third party) into fit columns: management vs IC, salary range (lower/upper), office days, commute from Oakland, tooling modernity, and specialties. Without Ollama these columns are left blank.
@@ -126,7 +126,7 @@ Google doesn't surface every posting. For companies you specifically care about,
 |---|---|
 | Example Co | `https://jobs.lever.co/example` |
 
-The link can be the company's Ashby, Greenhouse, or Lever board, or any posting on it. Every `full`, `incremental`, and `tracked` run reads the board's public feed and adds all open jobs that pass the location and relevance checks, whatever the posting date. This uses no SerpApi searches. Workday and Rippling boards can't be tracked yet. Neither can Greenhouse companies that redirect postings to their own website; the run says so when it finds one.
+The link can be the company's Ashby, Greenhouse, or Lever board, or any posting on it. Every `full`, `incremental`, and `tracked` run reads the board's public feed and adds all open jobs that pass the location and relevance checks, whatever the posting date. This uses no SerpApi searches. Workday and Rippling boards can't be tracked yet.
 
 ## Output schema
 
